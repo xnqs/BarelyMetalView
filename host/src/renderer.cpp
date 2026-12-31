@@ -1,0 +1,599 @@
+#include "renderer.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace bmv::host {
+
+namespace {
+
+constexpr const char *kVertexShader = R"GLSL(
+#version 330 core
+out vec2 v_uv;
+void main() {
+    /* Fullscreen triangle covering [-1, 1] without a VBO */
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0,
+                    (gl_VertexID == 2) ? 3.0 : -1.0);
+    gl_Position = vec4(pos, 0.0, 1.0);
+    /* Flip V so top-left of Windows desktop maps to top-left of viewport */
+    v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+}
+)GLSL";
+
+/*
+ * Single-pass desktop + hardware cursor compositor:
+ *  - u_format == 1: BGRA texture (GL_BGRA uploaded into GL_RGBA8 -> .rgb is true RGB)
+ *  - u_format == 2: Full-range BT.709 NV12 (exact inverse of guest HLSL compute shader)
+ *  - Hardware cursor: alpha blend + exact bitwise XOR for Windows MONOCHROME / MASKED_COLOR cursors
+ */
+constexpr const char *kFragmentShader = R"GLSL(
+#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform sampler2D u_tex_bgra;
+uniform sampler2D u_tex_y;
+uniform sampler2D u_tex_uv;
+uniform sampler2D u_tex_cur_color;
+uniform sampler2D u_tex_cur_xor;
+
+uniform int  u_format;
+uniform vec2 u_desktop_size;
+uniform int  u_cursor_enabled;
+uniform vec2 u_cursor_pos;
+uniform vec2 u_cursor_size;
+
+void main() {
+    vec3 rgb = vec3(0.0);
+    if (u_format == 1) {
+        rgb = texture(u_tex_bgra, v_uv).rgb;
+    } else if (u_format == 2) {
+        float y = texture(u_tex_y, v_uv).r;
+        vec2 uv = texture(u_tex_uv, v_uv).rg - vec2(0.5, 0.5);
+        rgb.r = y + 1.574800 * uv.y;
+        rgb.g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+        rgb.b = y + 1.855600 * uv.x;
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
+
+    if (u_cursor_enabled != 0 && u_cursor_size.x > 0.0 && u_cursor_size.y > 0.0) {
+        vec2 desktop_px = v_uv * u_desktop_size;
+        vec2 rel = (desktop_px - u_cursor_pos) / u_cursor_size;
+        if (rel.x >= 0.0 && rel.x < 1.0 && rel.y >= 0.0 && rel.y < 1.0) {
+            vec4 c = texture(u_tex_cur_color, rel);
+            float xmask = texture(u_tex_cur_xor, rel).r;
+            if (xmask > 0.5) {
+                uvec3 bg_u = uvec3(round(rgb * 255.0));
+                uvec3 fg_u = uvec3(round(c.rgb * 255.0));
+                rgb = vec3(bg_u ^ fg_u) / 255.0;
+            } else {
+                rgb = mix(rgb, c.rgb, c.a);
+            }
+        }
+    }
+
+    frag_color = vec4(rgb, 1.0);
+}
+)GLSL";
+
+GLuint compile_stage(const GlFuncs &gl, GLenum type, const char *src) {
+    const GLuint sh = gl.CreateShader(type);
+    gl.ShaderSource(sh, 1, &src, nullptr);
+    gl.CompileShader(sh);
+    GLint ok = 0;
+    gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024]{};
+        gl.GetShaderInfoLog(sh, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[bmv-host] GLSL compile error: %s\n", log);
+        gl.DeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+} /* namespace */
+
+Renderer::~Renderer() {
+    shutdown();
+}
+
+void Renderer::shutdown() noexcept {
+    if (gl_ctx_ != nullptr) {
+        if (frame_fence_ != nullptr && gl_.DeleteSync) {
+            gl_.DeleteSync(frame_fence_);
+            frame_fence_ = nullptr;
+        }
+        if (tex_bgra_ != 0) glDeleteTextures(1, &tex_bgra_);
+        if (tex_y_ != 0) glDeleteTextures(1, &tex_y_);
+        if (tex_uv_ != 0) glDeleteTextures(1, &tex_uv_);
+        if (tex_cur_color_ != 0) glDeleteTextures(1, &tex_cur_color_);
+        if (tex_cur_xor_ != 0) glDeleteTextures(1, &tex_cur_xor_);
+        if (pbos_[0] != 0 && gl_.DeleteBuffers) gl_.DeleteBuffers(2, pbos_);
+        if (program_ != 0 && gl_.DeleteProgram) gl_.DeleteProgram(program_);
+        if (vao_ != 0 && gl_.DeleteVertexArrays) gl_.DeleteVertexArrays(1, &vao_);
+        SDL_GL_DestroyContext(gl_ctx_);
+        gl_ctx_ = nullptr;
+    }
+    if (window_ != nullptr) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    tex_bgra_ = tex_y_ = tex_uv_ = tex_cur_color_ = tex_cur_xor_ = 0;
+    pbos_[0] = pbos_[1] = 0;
+    pbo_capacity_ = 0;
+    program_ = vao_ = 0;
+    SDL_Quit();
+}
+
+bool Renderer::initialize(const RendererConfig &cfg) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "[bmv-host] SDL_Init failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (cfg.fullscreen && !cfg.borderless) {
+        flags |= SDL_WINDOW_FULLSCREEN;
+    }
+
+    window_ = SDL_CreateWindow(cfg.title.c_str(), cfg.initial_width, cfg.initial_height, flags);
+    if (window_ == nullptr) {
+        std::fprintf(stderr, "[bmv-host] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        shutdown();
+        return false;
+    }
+    fullscreen_ = cfg.fullscreen && !cfg.borderless;
+    if (cfg.borderless) {
+        apply_borderless_mode(true);
+    }
+
+    gl_ctx_ = SDL_GL_CreateContext(window_);
+    if (gl_ctx_ == nullptr) {
+        std::fprintf(stderr, "[bmv-host] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        shutdown();
+        return false;
+    }
+
+    SDL_GL_SetSwapInterval(cfg.vsync ? 1 : 0);
+
+    if (!gl_.load() || !compile_shaders()) {
+        shutdown();
+        return false;
+    }
+
+    gl_.GenVertexArrays(1, &vao_);
+    gl_.GenBuffers(2, pbos_);
+    glGenTextures(1, &tex_bgra_);
+    glGenTextures(1, &tex_y_);
+    glGenTextures(1, &tex_uv_);
+    glGenTextures(1, &tex_cur_color_);
+    glGenTextures(1, &tex_cur_xor_);
+
+    auto setup_tex = [](GLuint tex, GLint filter) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    };
+    setup_tex(tex_bgra_, GL_LINEAR);
+    setup_tex(tex_y_, GL_LINEAR);
+    setup_tex(tex_uv_, GL_LINEAR);
+    setup_tex(tex_cur_color_, GL_NEAREST);
+    setup_tex(tex_cur_xor_, GL_NEAREST);
+
+    const char *driver = SDL_GetCurrentVideoDriver();
+    std::printf("[bmv-host] Video driver: %s | GL: %s\n",
+                driver ? driver : "unknown",
+                reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
+    return true;
+}
+
+bool Renderer::compile_shaders() {
+    const GLuint vs = compile_stage(gl_, GL_VERTEX_SHADER, kVertexShader);
+    const GLuint fs = compile_stage(gl_, GL_FRAGMENT_SHADER, kFragmentShader);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) gl_.DeleteShader(vs);
+        if (fs != 0) gl_.DeleteShader(fs);
+        return false;
+    }
+
+    program_ = gl_.CreateProgram();
+    gl_.AttachShader(program_, vs);
+    gl_.AttachShader(program_, fs);
+    gl_.LinkProgram(program_);
+    gl_.DeleteShader(vs);
+    gl_.DeleteShader(fs);
+
+    GLint ok = 0;
+    gl_.GetProgramiv(program_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024]{};
+        gl_.GetProgramInfoLog(program_, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[bmv-host] GLSL link error: %s\n", log);
+        gl_.DeleteProgram(program_);
+        program_ = 0;
+        return false;
+    }
+
+    gl_.UseProgram(program_);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_bgra"), 0);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_y"), 1);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_uv"), 2);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_cur_color"), 3);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_cur_xor"), 4);
+
+    u_format_       = gl_.GetUniformLocation(program_, "u_format");
+    u_desktop_size_ = gl_.GetUniformLocation(program_, "u_desktop_size");
+    u_cursor_en_    = gl_.GetUniformLocation(program_, "u_cursor_enabled");
+    u_cursor_pos_   = gl_.GetUniformLocation(program_, "u_cursor_pos");
+    u_cursor_size_  = gl_.GetUniformLocation(program_, "u_cursor_size");
+    return true;
+}
+
+void Renderer::apply_borderless_mode(bool enable) {
+    if (window_ == nullptr || borderless_ == enable) {
+        return;
+    }
+    if (enable) {
+        if (fullscreen_) {
+            fullscreen_ = false;
+            SDL_SetWindowFullscreen(window_, false);
+        }
+        SDL_GetWindowPosition(window_, &saved_rect_.x, &saved_rect_.y);
+        SDL_GetWindowSize(window_, &saved_rect_.w, &saved_rect_.h);
+
+        const SDL_DisplayID did = SDL_GetDisplayForWindow(window_);
+        SDL_Rect bounds{};
+        if (SDL_GetDisplayBounds(did, &bounds)) {
+            SDL_SetWindowBordered(window_, false);
+            SDL_SetWindowPosition(window_, bounds.x, bounds.y);
+            SDL_SetWindowSize(window_, bounds.w, bounds.h);
+            borderless_ = true;
+        }
+    } else {
+        SDL_SetWindowBordered(window_, true);
+        SDL_SetWindowPosition(window_, saved_rect_.x, saved_rect_.y);
+        SDL_SetWindowSize(window_, saved_rect_.w, saved_rect_.h);
+        borderless_ = false;
+    }
+}
+
+double Renderer::host_refresh_hz() const noexcept {
+    if (window_ == nullptr) {
+        return 60.0;
+    }
+    const SDL_DisplayID did = SDL_GetDisplayForWindow(window_);
+    const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(did);
+    if (mode != nullptr && mode->refresh_rate > 10.0f) {
+        return static_cast<double>(mode->refresh_rate);
+    }
+    return 60.0;
+}
+
+bool Renderer::pump_events(bool &needs_redraw) {
+    needs_redraw = false;
+    SDL_Event ev{};
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT) {
+            return false;
+        }
+        if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+            ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+            ev.type == SDL_EVENT_WINDOW_RESIZED) {
+            needs_redraw = true;
+        }
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+            if (ev.key.scancode == SDL_SCANCODE_F11 && (ev.key.mod & SDL_KMOD_SHIFT) != 0) {
+                /* Shift+F11: toggle borderless desktop-sized window (zero X11 unredirection lag) */
+                apply_borderless_mode(!borderless_);
+                needs_redraw = true;
+            } else if (ev.key.scancode == SDL_SCANCODE_F11 ||
+                       (ev.key.scancode == SDL_SCANCODE_RETURN && (ev.key.mod & SDL_KMOD_ALT) != 0)) {
+                if (borderless_) {
+                    apply_borderless_mode(false);
+                } else {
+                    fullscreen_ = !fullscreen_;
+                    SDL_SetWindowFullscreen(window_, fullscreen_);
+                }
+                needs_redraw = true;
+            } else if (ev.key.scancode == SDL_SCANCODE_Q && (ev.key.mod & SDL_KMOD_CTRL) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void Renderer::ensure_pbos(size_t bytes) {
+    if (bytes <= pbo_capacity_ || pbos_[0] == 0) {
+        return;
+    }
+    pbo_capacity_ = bytes;
+    for (int i = 0; i < 2; ++i) {
+        gl_.BindBuffer(GL_PIXEL_UNPACK_BUFFER, pbos_[i]);
+        gl_.BufferData(GL_PIXEL_UNPACK_BUFFER,
+                       static_cast<GLsizeiptr>(pbo_capacity_), nullptr, GL_STREAM_DRAW);
+    }
+    gl_.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+}
+
+void Renderer::ensure_desktop_textures(uint32_t w, uint32_t h, bmv_format_t fmt) {
+    if (tex_w_ == w && tex_h_ == h && active_fmt_ == fmt) {
+        return;
+    }
+    tex_w_      = w;
+    tex_h_      = h;
+    active_fmt_ = fmt;
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (fmt == BMV_FMT_RAW_BGRA) {
+        glBindTexture(GL_TEXTURE_2D, tex_bgra_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                     static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                     0, GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
+    } else if (fmt == BMV_FMT_RAW_NV12) {
+        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8,
+                     static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                     0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, tex_uv_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8,
+                     static_cast<GLsizei>(w / 2u), static_cast<GLsizei>(h / 2u),
+                     0, GL_RG, GL_UNSIGNED_BYTE, nullptr);
+    }
+}
+
+void Renderer::upload_frame(const FrameOutput &frame) {
+    const auto &d = frame.desc;
+    const auto fmt = static_cast<bmv_format_t>(d.format);
+    if (fmt != BMV_FMT_RAW_BGRA && fmt != BMV_FMT_RAW_NV12) {
+        return;
+    }
+
+    ensure_desktop_textures(d.width, d.height, fmt);
+    ensure_pbos(d.payload_bytes);
+
+    /* Async double-buffered PBO upload: orphan + map avoids stalling on prior frame DMA */
+    bool used_pbo = false;
+    if (pbos_[0] != 0 && d.payload_bytes <= pbo_capacity_) {
+        pbo_idx_ ^= 1u;
+        gl_.BindBuffer(GL_PIXEL_UNPACK_BUFFER, pbos_[pbo_idx_]);
+        gl_.BufferData(GL_PIXEL_UNPACK_BUFFER,
+                       static_cast<GLsizeiptr>(pbo_capacity_), nullptr, GL_STREAM_DRAW);
+        void *mapped = gl_.MapBufferRange(
+            GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(d.payload_bytes),
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        if (mapped != nullptr) {
+            std::memcpy(mapped, frame.pixels.data(), d.payload_bytes);
+            gl_.UnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+            used_pbo = true;
+        } else {
+            gl_.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        }
+    }
+
+    const uint8_t *base_ptr = used_pbo ? nullptr : frame.pixels.data();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    if (fmt == BMV_FMT_RAW_BGRA) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(d.stride_y / 4u));
+        glBindTexture(GL_TEXTURE_2D, tex_bgra_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        static_cast<GLsizei>(d.width), static_cast<GLsizei>(d.height),
+                        GL_BGRA, GL_UNSIGNED_BYTE, base_ptr);
+    } else if (fmt == BMV_FMT_RAW_NV12) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(d.stride_y));
+        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        static_cast<GLsizei>(d.width), static_cast<GLsizei>(d.height),
+                        GL_RED, GL_UNSIGNED_BYTE, base_ptr);
+
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(d.stride_uv / 2u));
+        glBindTexture(GL_TEXTURE_2D, tex_uv_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        static_cast<GLsizei>(d.width / 2u), static_cast<GLsizei>(d.height / 2u),
+                        GL_RG, GL_UNSIGNED_BYTE, base_ptr + d.uv_offset);
+    }
+
+    if (used_pbo) {
+        gl_.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    has_frame_ = true;
+}
+
+void Renderer::decode_and_upload_cursor(const CursorOutput &cursor) {
+    const auto &st = cursor.state;
+    const auto ctype = static_cast<bmv_cursor_type_t>(st.shape_type);
+    if (ctype == BMV_CURSOR_NONE || cursor.shape_raw.size() < st.shape_bytes) {
+        return;
+    }
+
+    const uint32_t w = st.shape_w;
+    const uint32_t h = (ctype == BMV_CURSOR_MONOCHROME) ? (st.shape_h / 2u) : st.shape_h;
+    if (w == 0u || h == 0u || w > BMV_MAX_CURSOR_DIM || h > BMV_MAX_CURSOR_DIM) {
+        return;
+    }
+
+    cur_rgba_buf_.assign(static_cast<size_t>(w) * h * 4u, 0u);
+    cur_xor_buf_.assign(static_cast<size_t>(w) * h, 0u);
+
+    const uint8_t *raw = cursor.shape_raw.data();
+
+    if (ctype == BMV_CURSOR_COLOR) {
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t *row = raw + static_cast<size_t>(y) * st.shape_pitch;
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t di = (static_cast<size_t>(y) * w + x) * 4u;
+                cur_rgba_buf_[di + 0] = row[x * 4u + 2]; /* R */
+                cur_rgba_buf_[di + 1] = row[x * 4u + 1]; /* G */
+                cur_rgba_buf_[di + 2] = row[x * 4u + 0]; /* B */
+                cur_rgba_buf_[di + 3] = row[x * 4u + 3]; /* A */
+            }
+        }
+    } else if (ctype == BMV_CURSOR_MASKED_COLOR) {
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t *row = raw + static_cast<size_t>(y) * st.shape_pitch;
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t px = static_cast<size_t>(y) * w + x;
+                const size_t di = px * 4u;
+                const uint8_t b = row[x * 4u + 0];
+                const uint8_t g = row[x * 4u + 1];
+                const uint8_t r = row[x * 4u + 2];
+                const uint8_t a = row[x * 4u + 3];
+                cur_rgba_buf_[di + 0] = r;
+                cur_rgba_buf_[di + 1] = g;
+                cur_rgba_buf_[di + 2] = b;
+                if (a != 0u) {
+                    /* Alpha 0xFF -> XOR RGB against underlying desktop pixel */
+                    cur_rgba_buf_[di + 3] = 0u;
+                    cur_xor_buf_[px]      = 255u;
+                } else {
+                    /* Alpha 0x00 -> Opaque RGB replace */
+                    cur_rgba_buf_[di + 3] = 255u;
+                    cur_xor_buf_[px]      = 0u;
+                }
+            }
+        }
+    } else if (ctype == BMV_CURSOR_MONOCHROME) {
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t *and_row = raw + static_cast<size_t>(y) * st.shape_pitch;
+            const uint8_t *xor_row = raw + static_cast<size_t>(y + h) * st.shape_pitch;
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t bit      = static_cast<uint8_t>(0x80u >> (x & 7u));
+                const bool    and_bit  = (and_row[x >> 3] & bit) != 0u;
+                const bool    xor_bit  = (xor_row[x >> 3] & bit) != 0u;
+                const size_t  px       = static_cast<size_t>(y) * w + x;
+                const size_t  di       = px * 4u;
+
+                if (!and_bit && !xor_bit) {
+                    /* Opaque black */
+                    cur_rgba_buf_[di + 3] = 255u;
+                } else if (!and_bit && xor_bit) {
+                    /* Opaque white */
+                    cur_rgba_buf_[di + 0] = 255u;
+                    cur_rgba_buf_[di + 1] = 255u;
+                    cur_rgba_buf_[di + 2] = 255u;
+                    cur_rgba_buf_[di + 3] = 255u;
+                } else if (and_bit && xor_bit) {
+                    /* Invert desktop pixel via XOR 0xFF */
+                    cur_rgba_buf_[di + 0] = 255u;
+                    cur_rgba_buf_[di + 1] = 255u;
+                    cur_rgba_buf_[di + 2] = 255u;
+                    cur_rgba_buf_[di + 3] = 0u;
+                    cur_xor_buf_[px]      = 255u;
+                }
+                /* and_bit && !xor_bit -> transparent (all zeros) */
+            }
+        }
+    }
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glBindTexture(GL_TEXTURE_2D, tex_cur_color_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                 static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, cur_rgba_buf_.data());
+
+    glBindTexture(GL_TEXTURE_2D, tex_cur_xor_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8,
+                 static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                 0, GL_RED, GL_UNSIGNED_BYTE, cur_xor_buf_.data());
+
+    cur_w_      = w;
+    cur_h_      = h;
+    has_cursor_ = true;
+}
+
+void Renderer::update_cursor(const CursorOutput &cursor) {
+    cur_x_       = cursor.state.x;
+    cur_y_       = cursor.state.y;
+    cur_visible_ = cursor.state.visible != 0u;
+    if (cursor.shape_updated) {
+        decode_and_upload_cursor(cursor);
+    }
+}
+
+void Renderer::clear_display() {
+    has_frame_   = false;
+    cur_visible_ = false;
+    has_cursor_  = false;
+}
+
+void Renderer::render() {
+    int win_w = 1;
+    int win_h = 1;
+    SDL_GetWindowSizeInPixels(window_, &win_w, &win_h);
+
+    glViewport(0, 0, win_w, win_h);
+    glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (has_frame_ && tex_w_ > 0u && tex_h_ > 0u) {
+        /* Aspect-ratio preserving letterbox/pillarbox viewport */
+        const double src_aspect = static_cast<double>(tex_w_) / static_cast<double>(tex_h_);
+        const double dst_aspect = static_cast<double>(win_w) / static_cast<double>(std::max(win_h, 1));
+        int vp_x = 0, vp_y = 0, vp_w = win_w, vp_h = win_h;
+        if (dst_aspect > src_aspect) {
+            vp_w = static_cast<int>(static_cast<double>(win_h) * src_aspect + 0.5);
+            vp_x = (win_w - vp_w) / 2;
+        } else {
+            vp_h = static_cast<int>(static_cast<double>(win_w) / src_aspect + 0.5);
+            vp_y = (win_h - vp_h) / 2;
+        }
+        glViewport(vp_x, vp_y, vp_w, vp_h);
+
+        gl_.UseProgram(program_);
+        gl_.Uniform1i(u_format_, static_cast<GLint>(active_fmt_));
+        gl_.Uniform2f(u_desktop_size_, static_cast<float>(tex_w_), static_cast<float>(tex_h_));
+        gl_.Uniform1i(u_cursor_en_, (cur_visible_ && has_cursor_) ? 1 : 0);
+        gl_.Uniform2f(u_cursor_pos_, static_cast<float>(cur_x_), static_cast<float>(cur_y_));
+        gl_.Uniform2f(u_cursor_size_, static_cast<float>(cur_w_), static_cast<float>(cur_h_));
+
+        gl_.ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex_bgra_);
+        gl_.ActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        gl_.ActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, tex_uv_);
+        gl_.ActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, tex_cur_color_);
+        gl_.ActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, tex_cur_xor_);
+
+        gl_.BindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    /*
+     * Enforce at most 1 frame in flight on the GPU so fullscreen X11/DRI3 cannot
+     * queue up a multi-frame FIFO backlog during rapid cursor/frame updates.
+     */
+    if (frame_fence_ != nullptr && gl_.ClientWaitSync && gl_.DeleteSync) {
+        gl_.ClientWaitSync(frame_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_C(50000000));
+        gl_.DeleteSync(frame_fence_);
+        frame_fence_ = nullptr;
+    }
+
+    SDL_GL_SwapWindow(window_);
+
+    if (gl_.FenceSync) {
+        frame_fence_ = gl_.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+    }
+}
+
+void Renderer::set_title(const std::string &title) {
+    if (window_ != nullptr) {
+        SDL_SetWindowTitle(window_, title.c_str());
+    }
+}
+
+} /* namespace bmv::host */

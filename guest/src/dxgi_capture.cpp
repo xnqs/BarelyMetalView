@@ -1,0 +1,425 @@
+#include "dxgi_capture.hpp"
+
+#include <bmv/seqlock.hpp>
+
+#include <windows.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+
+namespace bmv::guest {
+
+namespace {
+
+bmv_cursor_type_t map_dxgi_cursor_type(UINT type) noexcept {
+    switch (type) {
+        case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME:
+            return BMV_CURSOR_MONOCHROME;
+        case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR:
+            return BMV_CURSOR_COLOR;
+        case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR:
+            return BMV_CURSOR_MASKED_COLOR;
+        default:
+            return BMV_CURSOR_NONE;
+    }
+}
+
+struct FrameReleaseGuard {
+    IDXGIOutputDuplication *dupl = nullptr;
+    ~FrameReleaseGuard() {
+        if (dupl != nullptr) {
+            dupl->ReleaseFrame();
+        }
+    }
+};
+
+} /* namespace */
+
+void DxgiCapture::stop_cursor_thread() noexcept {
+    cursor_thread_run_.store(false, std::memory_order_release);
+    if (cursor_thread_.joinable()) {
+        cursor_thread_.join();
+    }
+}
+
+void DxgiCapture::start_cursor_thread(MemRing &ring) {
+    stop_cursor_thread();
+    if (!cfg_.enable_cursor) {
+        return;
+    }
+    cursor_thread_run_.store(true, std::memory_order_release);
+    cursor_thread_ = std::thread(&DxgiCapture::cursor_thread_loop, this, &ring);
+}
+
+/*
+ * Dedicated ~1000 Hz cursor position publisher using GetCursorPos().
+ * Decouples cursor responsiveness from DXGI vblank cadence and GPU frame readbacks.
+ */
+void DxgiCapture::cursor_thread_loop(MemRing *ring) {
+    HANDLE timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+    while (cursor_thread_run_.load(std::memory_order_acquire)) {
+        if (timer != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -10000; /* 1.0 ms relative */
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, 2);
+        } else {
+            Sleep(1);
+        }
+
+        if (!cursor_thread_run_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        POINT pt{};
+        if (!GetCursorPos(&pt)) {
+            continue;
+        }
+
+        std::lock_guard<std::mutex> lock(cursor_mtx_);
+        if (!cur_visible_ || !cur_has_shape_ || !ring->is_initialized()) {
+            continue;
+        }
+
+        const int32_t nx = static_cast<int32_t>(pt.x) - desktop_left_ - cur_hot_x_;
+        const int32_t ny = static_cast<int32_t>(pt.y) - desktop_top_ - cur_hot_y_;
+        if (nx == cur_last_x_ && ny == cur_last_y_) {
+            continue;
+        }
+
+        uint8_t *chunk0 = ring->chunk0();
+        if (chunk0 == nullptr) {
+            continue;
+        }
+        auto *ctrl = bmv::control_block_rw(chunk0);
+        /* Odd/even seqlock: odd signals write-in-progress to host reader */
+        bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_ + 1u);
+        ctrl->cursor.x = nx;
+        ctrl->cursor.y = ny;
+        bmv::memory_fence_release();
+        cursor_seq_ += 2u;
+        bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_);
+
+        cur_last_x_ = nx;
+        cur_last_y_ = ny;
+    }
+
+    if (timer != nullptr) {
+        CloseHandle(timer);
+    }
+}
+
+void DxgiCapture::shutdown() noexcept {
+    stop_cursor_thread();
+    dupl_.reset();
+    converter_.reset();
+    context_.reset();
+    device_.reset();
+    desktop_left_  = 0;
+    desktop_top_   = 0;
+    width_         = 0;
+    height_        = 0;
+    frame_seq_     = 0;
+    cursor_seq_    = 0;
+    shape_seq_     = 0;
+    first_frame_   = true;
+    cur_hot_x_     = 0;
+    cur_hot_y_     = 0;
+    cur_last_x_    = INT32_MIN;
+    cur_last_y_    = INT32_MIN;
+    cur_visible_   = false;
+    cur_has_shape_ = false;
+}
+
+uint32_t DxgiCapture::query_refresh_mhz(const DXGI_OUTPUT_DESC &desc) const {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency > 0u && dm.dmDisplayFrequency < 1000u) {
+        return dm.dmDisplayFrequency * 1000u;
+    }
+    return 60000u;
+}
+
+bool DxgiCapture::initialize(const CaptureConfig &cfg, MemRing &ring) {
+    shutdown();
+    cfg_ = cfg;
+
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[bmv-guest] CreateDXGIFactory1 failed: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = factory->EnumAdapters1(cfg.adapter_index, adapter.put());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[bmv-guest] EnumAdapters1(%u) failed: 0x%08lx\n",
+                     cfg.adapter_index, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+    hr = D3D11CreateDevice(
+        adapter.get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels,
+        static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+        D3D11_SDK_VERSION,
+        device_.put(),
+        &obtained,
+        context_.put());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[bmv-guest] D3D11CreateDevice failed: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    ComPtr<IDXGIOutput> output;
+    hr = adapter->EnumOutputs(cfg.output_index, output.put());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[bmv-guest] EnumOutputs(%u) failed: 0x%08lx\n",
+                     cfg.output_index, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    DXGI_OUTPUT_DESC out_desc{};
+    output->GetDesc(&out_desc);
+    const LONG w = out_desc.DesktopCoordinates.right - out_desc.DesktopCoordinates.left;
+    const LONG h = out_desc.DesktopCoordinates.bottom - out_desc.DesktopCoordinates.top;
+    if (w <= 0 || h <= 0) {
+        std::fprintf(stderr, "[bmv-guest] Output %u has no active desktop mode\n", cfg.output_index);
+        return false;
+    }
+
+    desktop_left_ = static_cast<int32_t>(out_desc.DesktopCoordinates.left);
+    desktop_top_  = static_cast<int32_t>(out_desc.DesktopCoordinates.top);
+    width_        = static_cast<uint32_t>(w);
+    height_       = static_cast<uint32_t>(h);
+    refresh_mhz_  = query_refresh_mhz(out_desc);
+
+    ComPtr<IDXGIOutput1> output1;
+    hr = output->QueryInterface(__uuidof(IDXGIOutput1), output1.put_void());
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    hr = output1->DuplicateOutput(device_.get(), dupl_.put());
+    if (FAILED(hr)) {
+        if (hr == E_ACCESSDENIED) {
+            if (!logged_denied_) {
+                std::puts("[bmv-guest] Desktop unavailable (UAC / lock screen); waiting...");
+                logged_denied_ = true;
+            }
+        } else {
+            std::fprintf(stderr, "[bmv-guest] DuplicateOutput failed: 0x%08lx\n",
+                         static_cast<unsigned long>(hr));
+        }
+        return false;
+    }
+    logged_denied_ = false;
+
+    if (!converter_.initialize(device_.get(), width_, height_, cfg.format)) {
+        std::fprintf(stderr, "[bmv-guest] FrameConverter init failed\n");
+        return false;
+    }
+
+    LARGE_INTEGER qpc_freq{};
+    QueryPerformanceFrequency(&qpc_freq);
+
+    if (!ring.initialize(converter_.out_width(),
+                         converter_.out_height(),
+                         refresh_mhz_,
+                         cfg.format,
+                         cfg.slot_count,
+                         converter_.slot_bytes(),
+                         static_cast<uint64_t>(qpc_freq.QuadPart),
+                         cfg.page_mode)) {
+        return false;
+    }
+
+    cursor_scratch_.reserve(BMV_MAX_CURSOR_BYTES);
+    dirty_scratch_.resize(BMV_MAX_DIRTY_RECTS);
+    start_cursor_thread(ring);
+    return true;
+}
+
+void DxgiCapture::update_cursor(const DXGI_OUTDUPL_FRAME_INFO &info, MemRing &ring) {
+    if (!cfg_.enable_cursor || info.LastMouseUpdateTime.QuadPart == 0) {
+        return;
+    }
+
+    /* Fetch shape outside the mutex so the 1000 Hz position thread never blocks on DXGI */
+    bool has_new_shape = false;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
+    UINT required = 0;
+    bmv_cursor_type_t ctype = BMV_CURSOR_NONE;
+
+    if (info.PointerShapeBufferSize > 0u && info.PointerShapeBufferSize <= BMV_MAX_CURSOR_BYTES) {
+        cursor_scratch_.resize(info.PointerShapeBufferSize);
+        const HRESULT hr = dupl_->GetFramePointerShape(
+            info.PointerShapeBufferSize,
+            cursor_scratch_.data(),
+            &required,
+            &shape_info);
+        if (SUCCEEDED(hr) && required > 0u && required <= BMV_MAX_CURSOR_BYTES) {
+            ctype = map_dxgi_cursor_type(shape_info.Type);
+            if (ctype != BMV_CURSOR_NONE && shape_info.Width <= BMV_MAX_CURSOR_DIM) {
+                has_new_shape = true;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(cursor_mtx_);
+    uint8_t *chunk0 = ring.chunk0();
+    if (chunk0 == nullptr) {
+        return;
+    }
+    auto *ctrl      = bmv::control_block_rw(chunk0);
+
+    /* Write new cursor shape into the inactive double buffer BEFORE opening the seqlock */
+    uint64_t next_shape_seq = shape_seq_;
+    if (has_new_shape) {
+        next_shape_seq = shape_seq_ + 1u;
+        if (!bmv::cursor_write(ring.chunks(), ring.is_4k(), next_shape_seq,
+                               cursor_scratch_.data(), required)) {
+            has_new_shape = false;
+        } else {
+            bmv::memory_fence_release();
+        }
+    }
+
+    /* Odd/even seqlock guarantees host never snapshots half-updated cursor metadata */
+    bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_ + 1u);
+
+    auto &cur         = ctrl->cursor;
+    cur.x             = static_cast<int32_t>(info.PointerPosition.Position.x);
+    cur.y             = static_cast<int32_t>(info.PointerPosition.Position.y);
+    cur.visible       = info.PointerPosition.Visible ? 1u : 0u;
+    cur.timestamp_qpc = static_cast<uint64_t>(info.LastMouseUpdateTime.QuadPart);
+
+    if (has_new_shape) {
+        cur.shape_type  = static_cast<uint32_t>(ctype);
+        cur.shape_w     = shape_info.Width;
+        cur.shape_h     = shape_info.Height;
+        cur.shape_pitch = shape_info.Pitch;
+        cur.shape_bytes = required;
+        cur.hot_x       = static_cast<int32_t>(shape_info.HotSpot.x);
+        cur.hot_y       = static_cast<int32_t>(shape_info.HotSpot.y);
+        cur.shape_seq   = next_shape_seq;
+        shape_seq_      = next_shape_seq;
+
+        cur_hot_x_     = cur.hot_x;
+        cur_hot_y_     = cur.hot_y;
+        cur_has_shape_ = true;
+    }
+
+    cur_visible_ = (cur.visible != 0u);
+    cur_last_x_  = cur.x;
+    cur_last_y_  = cur.y;
+
+    bmv::memory_fence_release();
+    cursor_seq_ += 2u;
+    bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_);
+}
+
+CaptureStepResult DxgiCapture::capture_once(MemRing &ring, uint32_t timeout_ms) {
+    DXGI_OUTDUPL_FRAME_INFO frame_info{};
+    ComPtr<IDXGIResource> desktop_res;
+
+    const HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.put());
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        return CaptureStepResult::Timeout;
+    }
+    if (hr == DXGI_ERROR_ACCESS_LOST) {
+        return CaptureStepResult::AccessLost;
+    }
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[bmv-guest] AcquireNextFrame failed: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return CaptureStepResult::AccessLost;
+    }
+
+    FrameReleaseGuard release_guard{dupl_.get()};
+
+    /* 1. Publish cursor shape / visibility updates */
+    update_cursor(frame_info, ring);
+
+    /* 2. Publish desktop frame if pixels changed (or initial frame) */
+    const bool has_frame = first_frame_ ||
+                           frame_info.LastPresentTime.QuadPart != 0 ||
+                           frame_info.AccumulatedFrames > 0u;
+    if (!has_frame) {
+        return CaptureStepResult::Ok;
+    }
+
+    ComPtr<ID3D11Texture2D> desktop_tex;
+    if (FAILED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D), desktop_tex.put_void()))) {
+        return CaptureStepResult::Ok;
+    }
+
+    const uint64_t next_seq  = frame_seq_ + 1u;
+    const uint32_t slot_idx  = static_cast<uint32_t>(next_seq % ring.slot_count());
+    const uint64_t slot_voff = static_cast<uint64_t>(slot_idx) * ring.slot_bytes();
+
+    ExtractedFrameInfo ext{};
+    if (!converter_.extract_to_ring(context_.get(), desktop_tex.get(), ring.chunks(), ring.is_4k(), slot_voff, ext)) {
+        return CaptureStepResult::Ok;
+    }
+
+    auto *ctrl = bmv::control_block_rw(ring.chunk0());
+    bmv_slot_desc_t desc{};
+    desc.seq           = next_seq;
+    desc.timestamp_qpc = static_cast<uint64_t>(frame_info.LastPresentTime.QuadPart);
+    desc.width         = ext.width;
+    desc.height        = ext.height;
+    desc.stride_y      = ext.stride_y;
+    desc.stride_uv     = ext.stride_uv;
+    desc.payload_bytes = ext.payload_bytes;
+    desc.format        = static_cast<uint32_t>(converter_.format());
+    desc.uv_offset     = ext.uv_offset;
+    desc.flags         = BMV_SLOT_FLAG_FULL_FRAME;
+
+    if (!first_frame_ && frame_info.TotalMetadataBufferSize > 0u) {
+        UINT dirty_bytes = 0;
+        const UINT cap_bytes = static_cast<UINT>(dirty_scratch_.size() * sizeof(RECT));
+        if (SUCCEEDED(dupl_->GetFrameDirtyRects(cap_bytes, dirty_scratch_.data(), &dirty_bytes))) {
+            const uint32_t count = std::min<uint32_t>(
+                dirty_bytes / static_cast<UINT>(sizeof(RECT)),
+                BMV_MAX_DIRTY_RECTS);
+            uint32_t valid = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                const RECT &r = dirty_scratch_[i];
+                if (r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
+                    const uint32_t rx = std::min<uint32_t>(static_cast<uint32_t>(r.right), ext.width);
+                    const uint32_t ry = std::min<uint32_t>(static_cast<uint32_t>(r.bottom), ext.height);
+                    const uint32_t lx = static_cast<uint32_t>(r.left);
+                    const uint32_t ty = static_cast<uint32_t>(r.top);
+                    if (lx < rx && ty < ry) {
+                        desc.dirty_rects[valid++] = {lx, ty, rx, ry};
+                    }
+                }
+            }
+            desc.dirty_rect_count = valid;
+        }
+    }
+
+    ctrl->slots[slot_idx] = desc;
+    bmv::memory_fence_release();
+    frame_seq_ = next_seq;
+    bmv::atomic_store_release(&ctrl->frame_seq, frame_seq_);
+    first_frame_ = false;
+
+    return CaptureStepResult::Ok;
+}
+
+} /* namespace bmv::guest */

@@ -1,0 +1,78 @@
+# BarelyMetalView
+
+Stealth, zero-`ivshmem`, zero-socket, zero-kernel-driver display transport for the [**BarelyMetal**](https://github.com/xnqs/BarelyMetal) KVM/QEMU stack (**live-verified `0/84` in VMAware** on Windows 11 VFIO).
+
+- **Protocol (`protocol/`):** Shared C11/C++20 ABI wire layout (`protocol.h` + `seqlock.hpp`) using a zero-static-string 192-bit `mix64` chunk invariant, automatic `2 MiB` (`MEM_LARGE_PAGES`) / `4 KiB` chunk support, quad-buffered frame seqlock, and odd/even `cursor_seq` seqlock.
+- **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via DXGI Desktop Duplication (supporting NVIDIA, AMD, and Intel GPUs in **Raw NV12** via D3D11 `cs_5_0` compute shader or **Raw BGRA**), plus an independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`) and a dedicated **1000 Hz `GetCursorPos()`** thread with `PerMonitorV2` DPI awareness.
+- **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, and single-pass hardware cursor XOR compositing).
+
+---
+
+## Build Instructions
+
+### 1. Linux Host Viewer (`bmv-host`) & Unit Tests
+```bash
+cmake -S . -B build-host-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-host-release
+ctest --test-dir build-host-release --output-on-failure
+```
+
+With AddressSanitizer + UndefinedBehaviorSanitizer:
+```bash
+cmake -S . -B build-host -G Ninja -DBMV_ENABLE_SANITIZERS=ON
+cmake --build build-host
+ctest --test-dir build-host --output-on-failure
+```
+
+### 2. Windows Guest Producer (`bmv-guest.exe`) — Cross-Compile from Linux
+Produces a compact, stripped, standalone `.exe` with zero MinGW runtime DLL dependencies and zero Winsock/network imports:
+```bash
+cmake -S . -B build-guest -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBMV_BUILD_HOST=OFF -DBMV_BUILD_GUEST=ON -DBMV_BUILD_TESTS=OFF
+cmake --build build-guest
+# Output: build-guest/guest/bmv-guest.exe
+```
+
+---
+
+## Quick Setup
+
+### 1. Libvirt / QEMU Shared Guest RAM
+No `ivshmem`, SPICE, or 1 GiB static hugepages are required. Add shared `memfd` backing to your libvirt domain XML:
+```xml
+<memoryBacking>
+  <source type="memfd"/>
+  <access mode="shared"/>
+</memoryBacking>
+```
+*(Or with raw QEMU: `-object memory-backend-memfd,id=mem,size=16G,share=on -machine memory-backend=mem`, or `memory-backend-file` in `/dev/shm` / `/dev/hugepages` with `share=on`.)*
+
+### 2. Windows Guest (`bmv-guest.exe`)
+No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES` if `SeLockMemoryPrivilege` is granted and contiguous 2 MiB physical runs are free, and automatically falls back to fragmentation-proof 4 KiB pages otherwise):
+```powershell
+.\bmv-guest.exe --format nv12
+# Options:
+#   --format nv12|bgra   Pixel format (default: nv12)
+#   --pages auto|2m|4k   Backing page size (default: auto)
+#   --adapter <idx>      DXGI adapter index (default: 0)
+#   --output <idx>       DXGI output index (default: 0)
+#   --slots <2..4>       Ring buffer slots (default: 4)
+#   --no-cursor          Disable separate hardware cursor plane
+```
+*(Tip: If you want 2 MiB large pages for `< 1 ms` host scan, grant **Lock pages in memory** in `secpol.msc`, sign out/in, and launch `bmv-guest.exe` at logon before Standby cache fragments 2 MiB runs.)*
+
+### 3. Linux Host Viewer (`bmv-host`)
+```bash
+./build-host-release/host/bmv-host --vm win11 --pin-core 0
+# Options:
+#   --vm <name>          Attach to libvirt domain's shared QEMU RAM backing
+#   --pid <qemu-pid>     Attach to QEMU process's shared memfd/hugetlbfs FD
+#   --file <path>        Map explicit QEMU memory-backend-file path (PROT_READ)
+#   --fullscreen         Start in fullscreen (F11 / Alt+Enter toggles)
+#   --borderless         Desktop-sized borderless window (Shift+F11; avoids X11 flip-queue lag)
+#   --vsync              Enable GL swap interval 1 (default: 0)
+#   --pin-core <cpu>     Pin host viewer thread to a housekeeping CPU core
+```
+Hotkeys (when `evdev` is ungrabbed): **`F11`** or **`Alt+Enter`** toggles fullscreen; **`Shift+F11`** toggles a desktop-sized borderless window; **`Ctrl+Q`** quits.
