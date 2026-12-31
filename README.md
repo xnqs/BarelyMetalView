@@ -50,18 +50,35 @@ No `ivshmem`, SPICE, or 1 GiB static hugepages are required. Add shared `memfd` 
 *(Or with raw QEMU: `-object memory-backend-memfd,id=mem,size=16G,share=on -machine memory-backend=mem`, or `memory-backend-file` in `/dev/shm` / `/dev/hugepages` with `share=on`.)*
 
 ### 2. Windows Guest (`bmv-guest.exe`)
-No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES` if `SeLockMemoryPrivilege` is granted and contiguous 2 MiB physical runs are free, and automatically falls back to fragmentation-proof 4 KiB pages otherwise):
+
+#### Recommended: Install as an Early-Boot `LocalSystem` Service (Captures Logon, Lock, `Ctrl+Alt+Del`, and UAC)
+Copy `bmv-guest.exe` to a protected folder (e.g., `C:\Program Files\BarelyMetalView\bmv-guest.exe`) and run once from an **Administrator PowerShell**:
+```powershell
+& "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format nv12
+```
+- Starts automatically at early Windows boot (`SERVICE_AUTO_START`) as `LocalSystem` (`BMVDisplaySvc`) and spawns a `SYSTEM` capture worker inside the active console session (`WTSGetActiveConsoleSessionId()`).
+- Uses `OpenInputDesktop()` + `SetThreadDesktop()` to capture **User Selection / Logon**, **Lock Screen**, **`Ctrl+Alt+Del`**, and **UAC Secure Desktop** seamlessly while reusing the same `MemRing` (so **2 MiB `MEM_LARGE_PAGES`** stays pinned across desktop switches!).
+- Automatically respawns across user logoff / Fast User Switching (`SERVICE_CONTROL_SESSIONCHANGE`).
+- To stop and remove the service:
+  ```powershell
+  & "C:\Program Files\BarelyMetalView\bmv-guest.exe" --uninstall-service
+  ```
+
+#### Interactive Mode (Manual Testing)
+No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES` if available, falling back to fragmentation-proof 4 KiB pages):
 ```powershell
 .\bmv-guest.exe --format nv12
 # Options:
-#   --format nv12|bgra   Pixel format (default: nv12)
-#   --pages auto|2m|4k   Backing page size (default: auto)
-#   --adapter <idx>      DXGI adapter index (default: 0)
-#   --output <idx>       DXGI output index (default: 0)
-#   --slots <2..4>       Ring buffer slots (default: 4)
-#   --no-cursor          Disable separate hardware cursor plane
+#   --format nv12|bgra       Pixel format (default: nv12)
+#   --pages auto|2m|4k       Backing page size (default: auto)
+#   --adapter <idx>          DXGI adapter index (default: 0)
+#   --output <idx>           DXGI output index (default: 0)
+#   --slots <2..4>           Ring buffer slots (default: 4)
+#   --no-cursor              Disable separate hardware cursor plane
+#   --install-service        Install & start LocalSystem auto-start service
+#   --uninstall-service      Stop & remove the Windows service
+#   --service-name <name>    Custom service name (default: BMVDisplaySvc)
 ```
-*(Tip: If you want 2 MiB large pages for `< 1 ms` host scan, grant **Lock pages in memory** in `secpol.msc`, sign out/in, and launch `bmv-guest.exe` at logon before Standby cache fragments 2 MiB runs.)*
 
 ### 3. Linux Host Viewer (`bmv-host`)
 ```bash

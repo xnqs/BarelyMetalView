@@ -5,6 +5,7 @@ add_executable(bmv-guest
     src/mem_ring.cpp
     src/nv12_convert.cpp
     src/dxgi_capture.cpp
+    src/service.cpp
     src/bmv_guest.rc
 )
 

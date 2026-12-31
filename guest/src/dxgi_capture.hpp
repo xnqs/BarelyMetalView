@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -48,22 +49,27 @@ public:
 
 private:
     uint32_t query_refresh_mhz(const DXGI_OUTPUT_DESC &desc) const;
+    bool attach_capture_thread_to_input_desktop();
+    bool input_desktop_changed() const;
     void update_cursor(const DXGI_OUTDUPL_FRAME_INFO &info, MemRing &ring);
     void start_cursor_thread(MemRing &ring);
     void stop_cursor_thread() noexcept;
     void cursor_thread_loop(MemRing *ring);
 
     CaptureConfig cfg_{};
-    int32_t       desktop_left_ = 0;
-    int32_t       desktop_top_  = 0;
-    uint32_t      width_        = 0;
-    uint32_t      height_       = 0;
-    uint32_t      refresh_mhz_  = 60000;
-    uint64_t      frame_seq_    = 0;
-    uint64_t      cursor_seq_   = 0; /* always even when stable; odd while writing */
-    uint64_t      shape_seq_    = 0;
-    bool          first_frame_  = true;
+    int32_t       desktop_left_  = 0;
+    int32_t       desktop_top_   = 0;
+    uint32_t      width_         = 0;
+    uint32_t      height_        = 0;
+    uint32_t      refresh_mhz_   = 60000;
+    uint64_t      frame_seq_     = 0;
+    uint64_t      cursor_seq_    = 0; /* always even when stable; odd while writing */
+    uint64_t      shape_seq_     = 0;
+    uint32_t      idle_timeouts_ = 0;
+    bool          first_frame_   = true;
     bool          logged_denied_ = false;
+    HDESK         held_desktop_  = nullptr;
+    std::wstring  desktop_name_;
 
     /* Shared cursor state synchronized between DXGI thread and 1000 Hz cursor-pos thread */
     std::mutex        cursor_mtx_;

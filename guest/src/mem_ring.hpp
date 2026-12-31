@@ -36,6 +36,18 @@ public:
 
     bool is_initialized() const noexcept { return !chunks_.empty(); }
     bool is_4k() const noexcept { return is_4k_; }
+    bool matches(uint32_t width,
+                 uint32_t height,
+                 bmv_format_t format,
+                 uint32_t slot_count,
+                 uint32_t slot_bytes) const noexcept {
+        return is_initialized() &&
+               width_ == width &&
+               height_ == height &&
+               format_ == format &&
+               slot_count_ == slot_count &&
+               slot_bytes_ == slot_bytes;
+    }
     uint64_t session_id() const noexcept { return session_id_; }
     uint32_t slot_count() const noexcept { return slot_count_; }
     uint32_t slot_bytes() const noexcept { return slot_bytes_; }
@@ -53,13 +65,16 @@ private:
     static uint64_t random_u64_nonzero();
 
     std::vector<uint8_t *> chunks_;
-    uint8_t *base_4k_       = nullptr;
-    size_t   base_4k_bytes_ = 0;
-    bool     locked_4k_     = false;
-    bool     is_4k_         = false;
-    uint64_t session_id_    = 0;
-    uint32_t slot_count_    = 0;
-    uint32_t slot_bytes_    = 0;
+    uint8_t     *base_4k_       = nullptr;
+    size_t       base_4k_bytes_ = 0;
+    bool         locked_4k_     = false;
+    bool         is_4k_         = false;
+    uint64_t     session_id_    = 0;
+    uint32_t     width_         = 0;
+    uint32_t     height_        = 0;
+    bmv_format_t format_        = BMV_FMT_NONE;
+    uint32_t     slot_count_    = 0;
+    uint32_t     slot_bytes_    = 0;
 };
 
 } /* namespace bmv::guest */

@@ -35,7 +35,65 @@ struct FrameReleaseGuard {
     }
 };
 
+std::wstring query_desktop_name(HDESK desk) {
+    if (desk == nullptr) {
+        return {};
+    }
+    DWORD needed = 0;
+    GetUserObjectInformationW(desk, UOI_NAME, nullptr, 0, &needed);
+    if (needed == 0 || needed > 512) {
+        return {};
+    }
+    std::wstring name(needed / sizeof(wchar_t), L'\0');
+    if (!GetUserObjectInformationW(desk, UOI_NAME, name.data(), needed, &needed)) {
+        return {};
+    }
+    while (!name.empty() && name.back() == L'\0') {
+        name.pop_back();
+    }
+    return name;
+}
+
+HDESK open_active_input_desktop() noexcept {
+    HDESK desk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (desk == nullptr) {
+        desk = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    }
+    return desk;
+}
+
 } /* namespace */
+
+bool DxgiCapture::attach_capture_thread_to_input_desktop() {
+    HDESK input = open_active_input_desktop();
+    if (input == nullptr) {
+        return false;
+    }
+    const std::wstring name = query_desktop_name(input);
+    if (!SetThreadDesktop(input)) {
+        CloseDesktop(input);
+        return false;
+    }
+    if (held_desktop_ != nullptr) {
+        CloseDesktop(held_desktop_);
+    }
+    held_desktop_ = input;
+    desktop_name_ = name;
+    return true;
+}
+
+bool DxgiCapture::input_desktop_changed() const {
+    if (desktop_name_.empty()) {
+        return false;
+    }
+    HDESK input = open_active_input_desktop();
+    if (input == nullptr) {
+        return false;
+    }
+    const std::wstring cur_name = query_desktop_name(input);
+    CloseDesktop(input);
+    return !cur_name.empty() && cur_name != desktop_name_;
+}
 
 void DxgiCapture::stop_cursor_thread() noexcept {
     cursor_thread_run_.store(false, std::memory_order_release);
@@ -58,6 +116,15 @@ void DxgiCapture::start_cursor_thread(MemRing &ring) {
  * Decouples cursor responsiveness from DXGI vblank cadence and GPU frame readbacks.
  */
 void DxgiCapture::cursor_thread_loop(MemRing *ring) {
+    /* Attach cursor thread to the active input desktop (WinSta0\Default or WinSta0\Winlogon) */
+    HDESK cursor_desk = open_active_input_desktop();
+    if (cursor_desk != nullptr) {
+        if (!SetThreadDesktop(cursor_desk)) {
+            CloseDesktop(cursor_desk);
+            cursor_desk = nullptr;
+        }
+    }
+
     HANDLE timer = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 
@@ -111,6 +178,9 @@ void DxgiCapture::cursor_thread_loop(MemRing *ring) {
     if (timer != nullptr) {
         CloseHandle(timer);
     }
+    if (cursor_desk != nullptr) {
+        CloseDesktop(cursor_desk);
+    }
 }
 
 void DxgiCapture::shutdown() noexcept {
@@ -119,13 +189,16 @@ void DxgiCapture::shutdown() noexcept {
     converter_.reset();
     context_.reset();
     device_.reset();
+    if (held_desktop_ != nullptr) {
+        CloseDesktop(held_desktop_);
+        held_desktop_ = nullptr;
+    }
+    desktop_name_.clear();
     desktop_left_  = 0;
     desktop_top_   = 0;
     width_         = 0;
     height_        = 0;
-    frame_seq_     = 0;
-    cursor_seq_    = 0;
-    shape_seq_     = 0;
+    idle_timeouts_ = 0;
     first_frame_   = true;
     cur_hot_x_     = 0;
     cur_hot_y_     = 0;
@@ -148,6 +221,12 @@ uint32_t DxgiCapture::query_refresh_mhz(const DXGI_OUTPUT_DESC &desc) const {
 bool DxgiCapture::initialize(const CaptureConfig &cfg, MemRing &ring) {
     shutdown();
     cfg_ = cfg;
+
+    /*
+     * Bind to the currently active input desktop (WinSta0\Default or WinSta0\Winlogon)
+     * so a LocalSystem console worker seamlessly captures Logon, Lock, Ctrl+Alt+Del, and UAC.
+     */
+    attach_capture_thread_to_input_desktop();
 
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void());
@@ -236,15 +315,38 @@ bool DxgiCapture::initialize(const CaptureConfig &cfg, MemRing &ring) {
     LARGE_INTEGER qpc_freq{};
     QueryPerformanceFrequency(&qpc_freq);
 
-    if (!ring.initialize(converter_.out_width(),
-                         converter_.out_height(),
-                         refresh_mhz_,
-                         cfg.format,
-                         cfg.slot_count,
-                         converter_.slot_bytes(),
-                         static_cast<uint64_t>(qpc_freq.QuadPart),
-                         cfg.page_mode)) {
-        return false;
+    /*
+     * Reuse the live MemRing across desktop switches (UAC / Ctrl+Alt+Del / Lock / Logon)
+     * whenever resolution & format are unchanged — keeps 2 MiB MEM_LARGE_PAGES pinned
+     * with zero host re-scan and zero black flash!
+     */
+    if (ring.matches(converter_.out_width(), converter_.out_height(),
+                     cfg.format, cfg.slot_count, converter_.slot_bytes())) {
+        auto *ctrl        = bmv::control_block_rw(ring.chunk0());
+        ctrl->refresh_mhz = refresh_mhz_;
+        frame_seq_        = ctrl->frame_seq;
+        cursor_seq_       = (ctrl->cursor_seq + 1u) & ~UINT64_C(1); /* ensure even */
+        shape_seq_        = ctrl->cursor.shape_seq;
+        if (ctrl->cursor.shape_type != BMV_CURSOR_NONE) {
+            cur_hot_x_     = ctrl->cursor.hot_x;
+            cur_hot_y_     = ctrl->cursor.hot_y;
+            cur_visible_   = (ctrl->cursor.visible != 0u);
+            cur_has_shape_ = true;
+        }
+    } else {
+        frame_seq_  = 0;
+        cursor_seq_ = 0;
+        shape_seq_  = 0;
+        if (!ring.initialize(converter_.out_width(),
+                             converter_.out_height(),
+                             refresh_mhz_,
+                             cfg.format,
+                             cfg.slot_count,
+                             converter_.slot_bytes(),
+                             static_cast<uint64_t>(qpc_freq.QuadPart),
+                             cfg.page_mode)) {
+            return false;
+        }
     }
 
     cursor_scratch_.reserve(BMV_MAX_CURSOR_BYTES);
@@ -338,8 +440,16 @@ CaptureStepResult DxgiCapture::capture_once(MemRing &ring, uint32_t timeout_ms) 
 
     const HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.put());
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        /* Periodically verify the active input desktop hasn't switched silently */
+        if (++idle_timeouts_ >= 15u) {
+            idle_timeouts_ = 0u;
+            if (input_desktop_changed()) {
+                return CaptureStepResult::AccessLost;
+            }
+        }
         return CaptureStepResult::Timeout;
     }
+    idle_timeouts_ = 0u;
     if (hr == DXGI_ERROR_ACCESS_LOST) {
         return CaptureStepResult::AccessLost;
     }

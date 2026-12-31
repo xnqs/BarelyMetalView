@@ -1,5 +1,6 @@
 #include "dxgi_capture.hpp"
 #include "mem_ring.hpp"
+#include "service.hpp"
 
 #include <windows.h>
 
@@ -7,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -26,60 +29,124 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     }
 }
 
+std::wstring utf8_to_wide(const char *s) {
+    if (s == nullptr || *s == '\0') {
+        return {};
+    }
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (needed <= 1) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), needed);
+    return out;
+}
+
 void print_usage() {
     std::puts("Usage: bmv-guest [options]");
-    std::puts("  --format nv12|bgra   Pixel format (default: nv12)");
-    std::puts("  --pages auto|2m|4k   Backing page size (default: auto = 2m with 4k fallback)");
-    std::puts("  --adapter <idx>      DXGI adapter index (default: 0)");
-    std::puts("  --output <idx>       DXGI output index (default: 0)");
-    std::puts("  --slots <2..4>       Ring buffer slots (default: 4)");
-    std::puts("  --no-cursor          Disable separate hardware cursor plane");
-    std::puts("  --help               Show this help");
+    std::puts("  --format nv12|bgra       Pixel format (default: nv12)");
+    std::puts("  --pages auto|2m|4k       Backing page size (default: auto = 2m with 4k fallback)");
+    std::puts("  --adapter <idx>          DXGI adapter index (default: 0)");
+    std::puts("  --output <idx>           DXGI output index (default: 0)");
+    std::puts("  --slots <2..4>           Ring buffer slots (default: 4)");
+    std::puts("  --no-cursor              Disable separate hardware cursor plane");
+    std::puts("  --install-service        Install & start LocalSystem auto-start service (Logon/UAC/Ctrl+Alt+Del)");
+    std::puts("  --uninstall-service      Stop & remove the Windows service");
+    std::puts("  --service-name <name>    Custom Windows service name (default: BMVDisplaySvc)");
+    std::puts("  --help                   Show this help");
+}
+
+bool should_stop(HANDLE stop_evt) noexcept {
+    if (!g_running.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (stop_evt != nullptr && WaitForSingleObject(stop_evt, 0) == WAIT_OBJECT_0) {
+        return true;
+    }
+    return false;
 }
 
 } /* namespace */
 
 int main(int argc, char **argv) {
     bmv::guest::CaptureConfig cfg{};
+    std::wstring service_name = bmv::guest::kDefaultServiceName;
+    std::wstring stop_event_name;
+    std::vector<std::wstring> forwarded_args;
+
+    enum class RunMode {
+        Interactive,
+        InstallService,
+        UninstallService,
+        ServiceDispatcher,
+        ConsoleWorker
+    };
+    RunMode mode = RunMode::Interactive;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage();
             return 0;
+        } else if (std::strcmp(argv[i], "--install-service") == 0) {
+            mode = RunMode::InstallService;
+        } else if (std::strcmp(argv[i], "--uninstall-service") == 0) {
+            mode = RunMode::UninstallService;
+        } else if (std::strcmp(argv[i], "--service") == 0) {
+            mode = RunMode::ServiceDispatcher;
+        } else if (std::strcmp(argv[i], "--worker") == 0) {
+            mode = RunMode::ConsoleWorker;
+        } else if (std::strcmp(argv[i], "--service-name") == 0 && i + 1 < argc) {
+            service_name = utf8_to_wide(argv[++i]);
+        } else if (std::strcmp(argv[i], "--stop-event") == 0 && i + 1 < argc) {
+            stop_event_name = utf8_to_wide(argv[++i]);
         } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
-            ++i;
-            if (std::strcmp(argv[i], "nv12") == 0) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--format");
+            forwarded_args.push_back(utf8_to_wide(val));
+            if (std::strcmp(val, "nv12") == 0) {
                 cfg.format = BMV_FMT_RAW_NV12;
-            } else if (std::strcmp(argv[i], "bgra") == 0) {
+            } else if (std::strcmp(val, "bgra") == 0) {
                 cfg.format = BMV_FMT_RAW_BGRA;
             } else {
-                std::fprintf(stderr, "Unknown format: %s\n", argv[i]);
+                std::fprintf(stderr, "Unknown format: %s\n", val);
                 return 1;
             }
         } else if (std::strcmp(argv[i], "--pages") == 0 && i + 1 < argc) {
-            ++i;
-            if (std::strcmp(argv[i], "auto") == 0) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--pages");
+            forwarded_args.push_back(utf8_to_wide(val));
+            if (std::strcmp(val, "auto") == 0) {
                 cfg.page_mode = bmv::guest::PageMode::Auto;
-            } else if (std::strcmp(argv[i], "2m") == 0) {
+            } else if (std::strcmp(val, "2m") == 0) {
                 cfg.page_mode = bmv::guest::PageMode::Large2M;
-            } else if (std::strcmp(argv[i], "4k") == 0) {
+            } else if (std::strcmp(val, "4k") == 0) {
                 cfg.page_mode = bmv::guest::PageMode::Standard4K;
             } else {
-                std::fprintf(stderr, "Unknown page mode: %s (expected auto|2m|4k)\n", argv[i]);
+                std::fprintf(stderr, "Unknown page mode: %s (expected auto|2m|4k)\n", val);
                 return 1;
             }
         } else if (std::strcmp(argv[i], "--adapter") == 0 && i + 1 < argc) {
-            cfg.adapter_index = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--adapter");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.adapter_index = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
         } else if (std::strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
-            cfg.output_index = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--output");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.output_index = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
         } else if (std::strcmp(argv[i], "--slots") == 0 && i + 1 < argc) {
-            cfg.slot_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--slots");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.slot_count = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
             if (cfg.slot_count < BMV_MIN_SLOTS || cfg.slot_count > BMV_MAX_SLOTS) {
                 std::fprintf(stderr, "--slots must be between %u and %u\n",
                              BMV_MIN_SLOTS, BMV_MAX_SLOTS);
                 return 1;
             }
         } else if (std::strcmp(argv[i], "--no-cursor") == 0) {
+            forwarded_args.push_back(L"--no-cursor");
             cfg.enable_cursor = false;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
@@ -88,24 +155,51 @@ int main(int argc, char **argv) {
         }
     }
 
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    if (mode == RunMode::InstallService) {
+        return bmv::guest::install_service(service_name, forwarded_args) ? 0 : 1;
+    }
+    if (mode == RunMode::UninstallService) {
+        return bmv::guest::uninstall_service(service_name) ? 0 : 1;
+    }
+    if (mode == RunMode::ServiceDispatcher) {
+        return bmv::guest::run_service_dispatcher(service_name, forwarded_args);
+    }
+
+    HANDLE stop_evt = nullptr;
+    if (!stop_event_name.empty()) {
+        stop_evt = OpenEventW(SYNCHRONIZE, FALSE, stop_event_name.c_str());
+    }
+
+    if (mode == RunMode::Interactive) {
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    }
 
     bmv::guest::MemRing ring;
     bmv::guest::DxgiCapture capture;
 
-    while (g_running.load(std::memory_order_acquire)) {
+    while (!should_stop(stop_evt)) {
         if (!capture.initialize(cfg, ring)) {
-            Sleep(500);
+            if (stop_evt != nullptr) {
+                WaitForSingleObject(stop_evt, 250);
+            } else {
+                Sleep(250);
+            }
             continue;
         }
 
-        while (g_running.load(std::memory_order_acquire)) {
+        while (!should_stop(stop_evt)) {
             const auto res = capture.capture_once(ring, 16u);
             if (res == bmv::guest::CaptureStepResult::AccessLost) {
-                std::puts("[bmv-guest] DXGI access lost (mode switch / UAC); reinitializing...");
+                /*
+                 * Keep `ring` alive across desktop transitions (UAC / Ctrl+Alt+Del / Lock / Logon)
+                 * so 2 MiB MEM_LARGE_PAGES stay pinned with zero host re-scan if resolution matches.
+                 */
                 capture.shutdown();
-                ring.shutdown();
-                Sleep(250);
+                if (stop_evt != nullptr) {
+                    WaitForSingleObject(stop_evt, 30);
+                } else {
+                    Sleep(30);
+                }
                 break;
             }
             if (res == bmv::guest::CaptureStepResult::FatalError) {
@@ -117,6 +211,11 @@ int main(int argc, char **argv) {
 
     capture.shutdown();
     ring.shutdown();
-    std::puts("[bmv-guest] Clean shutdown complete.");
+    if (stop_evt != nullptr) {
+        CloseHandle(stop_evt);
+    }
+    if (mode == RunMode::Interactive) {
+        std::puts("[bmv-guest] Clean shutdown complete.");
+    }
     return 0;
 }

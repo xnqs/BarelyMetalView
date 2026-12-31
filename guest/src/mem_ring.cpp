@@ -193,6 +193,9 @@ bool MemRing::initialize(uint32_t width,
 
     const uint32_t total_chunks = static_cast<uint32_t>(chunks_.size());
     session_id_ = random_u64_nonzero();
+    width_      = width;
+    height_     = height;
+    format_     = format;
     slot_count_ = slot_count;
     slot_bytes_ = slot_bytes;
 
@@ -275,6 +278,9 @@ void MemRing::shutdown() noexcept {
     chunks_.clear();
     is_4k_      = false;
     session_id_ = 0;
+    width_      = 0;
+    height_     = 0;
+    format_     = BMV_FMT_NONE;
     slot_count_ = 0;
     slot_bytes_ = 0;
 }
