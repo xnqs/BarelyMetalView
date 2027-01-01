@@ -195,12 +195,15 @@ void DxgiCapture::cursor_thread_loop(MemRing *ring) {
 
 void DxgiCapture::shutdown() noexcept {
     stop_cursor_thread();
+    wgc_.shutdown();
+    nvfbc_.shutdown();
     dupl_.reset();
     capture_copy_tex_.reset();
     encoder_.reset();
     converter_.reset();
     context_.reset();
     device_.reset();
+    active_backend_   = CaptureBackend::Dxgi;
     use_encoder_      = false;
     last_capture_qpc_ = 0;
     min_frame_qpc_    = 0;
@@ -334,26 +337,68 @@ bool DxgiCapture::initialize(const CaptureConfig &cfg, MemRing &ring) {
     height_       = static_cast<uint32_t>(h);
     refresh_mhz_  = query_refresh_mhz(out_desc);
 
-    ComPtr<IDXGIOutput1> output1;
-    hr = output->QueryInterface(__uuidof(IDXGIOutput1), output1.put_void());
-    if (FAILED(hr)) {
-        return false;
+    active_backend_ = CaptureBackend::Dxgi;
+    const bool is_secure_desktop =
+        (!desktop_name_.empty() && _wcsicmp(desktop_name_.c_str(), L"Default") != 0);
+
+    if (cfg.capture == CaptureBackend::Wgc) {
+        if (!is_secure_desktop && out_desc.Monitor != nullptr) {
+            uint32_t wgc_w = 0;
+            uint32_t wgc_h = 0;
+            if (wgc_.initialize(device_.get(), out_desc.Monitor, cfg.enable_cursor, wgc_w, wgc_h)) {
+                width_          = wgc_w;
+                height_         = wgc_h;
+                active_backend_ = CaptureBackend::Wgc;
+            } else {
+                std::fprintf(stderr,
+                             "[bmv-guest] WGC init failed; falling back to DXGI Desktop Duplication\n");
+            }
+        } else if (is_secure_desktop) {
+            std::puts("[bmv-guest] Secure Desktop active; using DXGI Desktop Duplication fallback");
+        }
+    } else if (cfg.capture == CaptureBackend::Nvfbc) {
+        if (!is_secure_desktop &&
+            nvfbc_.initialize(cfg.adapter_index, width_, height_, cfg.enable_cursor)) {
+            active_backend_ = CaptureBackend::Nvfbc;
+        } else if (is_secure_desktop) {
+            std::puts("[bmv-guest] Secure Desktop active; using DXGI Desktop Duplication fallback");
+        }
     }
 
-    hr = output1->DuplicateOutput(device_.get(), dupl_.put());
-    if (FAILED(hr)) {
-        if (hr == E_ACCESSDENIED) {
-            if (!logged_denied_) {
-                std::puts("[bmv-guest] Desktop unavailable (UAC / lock screen); waiting...");
-                logged_denied_ = true;
-            }
-        } else {
-            std::fprintf(stderr, "[bmv-guest] DuplicateOutput failed: 0x%08lx\n",
-                         static_cast<unsigned long>(hr));
+    if (active_backend_ == CaptureBackend::Dxgi) {
+        ComPtr<IDXGIOutput1> output1;
+        hr = output->QueryInterface(__uuidof(IDXGIOutput1), output1.put_void());
+        if (FAILED(hr)) {
+            return false;
         }
-        return false;
+
+        hr = output1->DuplicateOutput(device_.get(), dupl_.put());
+        if (FAILED(hr)) {
+            if (hr == E_ACCESSDENIED) {
+                if (!logged_denied_) {
+                    std::puts("[bmv-guest] Desktop unavailable (UAC / lock screen); waiting...");
+                    logged_denied_ = true;
+                }
+            } else {
+                std::fprintf(stderr, "[bmv-guest] DuplicateOutput failed: 0x%08lx\n",
+                             static_cast<unsigned long>(hr));
+            }
+            return false;
+        }
     }
     logged_denied_ = false;
+
+    if (!logged_backend_ || last_logged_backend_ != active_backend_) {
+        const char *backend_label = "DXGI Desktop Duplication";
+        if (active_backend_ == CaptureBackend::Wgc) {
+            backend_label = "WGC (Windows.Graphics.Capture, native cursor)";
+        } else if (active_backend_ == CaptureBackend::Nvfbc) {
+            backend_label = "NvFBC (NVFBC_TO_SYS ARGB, native cursor)";
+        }
+        std::printf("[bmv-guest] Capture backend: %s\n", backend_label);
+        logged_backend_      = true;
+        last_logged_backend_ = active_backend_;
+    }
 
     use_encoder_ = (bmv_format_is_encoded(static_cast<uint32_t>(cfg.format)) != 0);
     uint32_t out_w      = 0;
@@ -443,8 +488,30 @@ bool DxgiCapture::initialize(const CaptureConfig &cfg, MemRing &ring) {
 
     cursor_scratch_.reserve(BMV_MAX_CURSOR_BYTES);
     dirty_scratch_.resize(BMV_MAX_DIRTY_RECTS);
-    start_cursor_thread(ring);
+    if (active_backend_ == CaptureBackend::Dxgi) {
+        start_cursor_thread(ring);
+    } else {
+        /* WGC and NvFBC composite cursor natively; hide separate cursor plane to prevent double cursor */
+        clear_separate_cursor_plane(ring);
+    }
     return true;
+}
+
+void DxgiCapture::clear_separate_cursor_plane(MemRing &ring) {
+    std::lock_guard<std::mutex> lock(cursor_mtx_);
+    uint8_t *chunk0 = ring.chunk0();
+    if (chunk0 == nullptr) {
+        return;
+    }
+    auto *ctrl = bmv::control_block_rw(chunk0);
+    bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_ + 1u);
+    ctrl->cursor.visible    = 0u;
+    ctrl->cursor.shape_type = BMV_CURSOR_NONE;
+    bmv::memory_fence_release();
+    cursor_seq_ += 2u;
+    bmv::atomic_store_release(&ctrl->cursor_seq, cursor_seq_);
+    cur_visible_   = false;
+    cur_has_shape_ = false;
 }
 
 void DxgiCapture::update_cursor(const DXGI_OUTDUPL_FRAME_INFO &info, MemRing &ring) {
@@ -554,97 +621,143 @@ CaptureStepResult DxgiCapture::capture_once(MemRing &ring, uint32_t timeout_ms) 
         }
     }
 
-    DXGI_OUTDUPL_FRAME_INFO frame_info{};
-    ComPtr<IDXGIResource> desktop_res;
+    ID3D11Texture2D *copy_dst = (use_encoder_ && encoder_.input_bgra_texture() != nullptr)
+        ? encoder_.input_bgra_texture()
+        : capture_copy_tex_.get();
+    const uint32_t copy_w = use_encoder_ ? encoder_.out_width() : width_;
+    const uint32_t copy_h = use_encoder_ ? encoder_.out_height() : height_;
 
-    const HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.put());
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        /* Periodically verify the active input desktop hasn't switched silently */
-        if (++idle_timeouts_ >= 15u) {
-            idle_timeouts_ = 0u;
-            if (input_desktop_changed()) {
-                return CaptureStepResult::AccessLost;
-            }
-        }
-        return CaptureStepResult::Timeout;
-    }
-    idle_timeouts_ = 0u;
-    if (hr == DXGI_ERROR_ACCESS_LOST) {
-        return CaptureStepResult::AccessLost;
-    }
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[bmv-guest] AcquireNextFrame failed: 0x%08lx\n",
-                     static_cast<unsigned long>(hr));
-        return CaptureStepResult::AccessLost;
-    }
-
-    FrameReleaseGuard release_guard{dupl_.get()};
-
-    /* 1. Publish cursor shape / visibility updates */
-    update_cursor(frame_info, ring);
-
-    /* 2. Publish desktop frame if pixels changed (or initial frame) */
-    const bool has_frame = first_frame_ ||
-                           frame_info.LastPresentTime.QuadPart != 0 ||
-                           frame_info.AccumulatedFrames > 0u;
-    if (!has_frame) {
-        return CaptureStepResult::Ok;
-    }
-
-    LARGE_INTEGER now_qpc{};
-    QueryPerformanceCounter(&now_qpc);
-
-    ComPtr<ID3D11Texture2D> desktop_tex;
-    if (FAILED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D), desktop_tex.put_void()))) {
-        return CaptureStepResult::Ok;
-    }
-
-    /* Collect dirty rects while DXGI frame is still acquired (raw modes only) */
-    uint32_t dirty_valid = 0;
+    uint64_t   frame_timestamp_qpc = 0;
+    uint32_t   dirty_valid         = 0;
     bmv_rect_t dirty_rects[BMV_MAX_DIRTY_RECTS]{};
-    if (!use_encoder_ && !first_frame_ && frame_info.TotalMetadataBufferSize > 0u) {
-        UINT dirty_bytes = 0;
-        const UINT cap_bytes = static_cast<UINT>(dirty_scratch_.size() * sizeof(RECT));
-        if (SUCCEEDED(dupl_->GetFrameDirtyRects(cap_bytes, dirty_scratch_.data(), &dirty_bytes))) {
-            const uint32_t count = std::min<uint32_t>(
-                dirty_bytes / static_cast<UINT>(sizeof(RECT)),
-                BMV_MAX_DIRTY_RECTS);
-            for (uint32_t i = 0; i < count; ++i) {
-                const RECT &r = dirty_scratch_[i];
-                if (r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
-                    const uint32_t rx = std::min<uint32_t>(static_cast<uint32_t>(r.right), converter_.out_width());
-                    const uint32_t ry = std::min<uint32_t>(static_cast<uint32_t>(r.bottom), converter_.out_height());
-                    const uint32_t lx = static_cast<uint32_t>(r.left);
-                    const uint32_t ty = static_cast<uint32_t>(r.top);
-                    if (lx < rx && ty < ry) {
-                        dirty_rects[dirty_valid++] = {lx, ty, rx, ry};
+
+    if (active_backend_ == CaptureBackend::Wgc) {
+        const auto wres = wgc_.acquire_to_texture(
+            context_.get(), copy_dst, copy_w, copy_h, timeout_ms, frame_timestamp_qpc);
+        if (wres == WgcAcquireResult::Timeout) {
+            if (++idle_timeouts_ >= 5u) {
+                idle_timeouts_ = 0u;
+                if (input_desktop_changed()) {
+                    return CaptureStepResult::AccessLost;
+                }
+            }
+            return CaptureStepResult::Timeout;
+        }
+        idle_timeouts_ = 0u;
+        if (wres == WgcAcquireResult::AccessLost) {
+            return CaptureStepResult::AccessLost;
+        }
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        last_capture_qpc_ = now_qpc.QuadPart;
+    } else if (active_backend_ == CaptureBackend::Nvfbc) {
+        const auto nres = nvfbc_.acquire_to_texture(
+            context_.get(), copy_dst, copy_w, copy_h, timeout_ms, frame_timestamp_qpc);
+        if (nres == NvfbcAcquireResult::Timeout) {
+            if (++idle_timeouts_ >= 5u) {
+                idle_timeouts_ = 0u;
+                if (input_desktop_changed()) {
+                    return CaptureStepResult::AccessLost;
+                }
+            }
+            return CaptureStepResult::Timeout;
+        }
+        idle_timeouts_ = 0u;
+        if (nres == NvfbcAcquireResult::AccessLost) {
+            return CaptureStepResult::AccessLost;
+        }
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        last_capture_qpc_ = now_qpc.QuadPart;
+    } else {
+        DXGI_OUTDUPL_FRAME_INFO frame_info{};
+        ComPtr<IDXGIResource> desktop_res;
+
+        const HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.put());
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            /* Periodically verify the active input desktop hasn't switched silently */
+            if (++idle_timeouts_ >= 5u) {
+                idle_timeouts_ = 0u;
+                if (input_desktop_changed()) {
+                    return CaptureStepResult::AccessLost;
+                }
+            }
+            return CaptureStepResult::Timeout;
+        }
+        idle_timeouts_ = 0u;
+        if (hr == DXGI_ERROR_ACCESS_LOST) {
+            return CaptureStepResult::AccessLost;
+        }
+        if (FAILED(hr)) {
+            std::fprintf(stderr, "[bmv-guest] AcquireNextFrame failed: 0x%08lx\n",
+                         static_cast<unsigned long>(hr));
+            return CaptureStepResult::AccessLost;
+        }
+
+        FrameReleaseGuard release_guard{dupl_.get()};
+
+        /* 1. Publish cursor shape / visibility updates */
+        update_cursor(frame_info, ring);
+
+        /* 2. Publish desktop frame if pixels changed (or initial frame) */
+        const bool has_frame = first_frame_ ||
+                               frame_info.LastPresentTime.QuadPart != 0 ||
+                               frame_info.AccumulatedFrames > 0u;
+        if (!has_frame) {
+            return CaptureStepResult::Ok;
+        }
+
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+
+        ComPtr<ID3D11Texture2D> desktop_tex;
+        if (FAILED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D), desktop_tex.put_void()))) {
+            return CaptureStepResult::Ok;
+        }
+
+        /* Collect dirty rects while DXGI frame is still acquired (raw modes only) */
+        if (!use_encoder_ && !first_frame_ && frame_info.TotalMetadataBufferSize > 0u) {
+            UINT dirty_bytes = 0;
+            const UINT cap_bytes = static_cast<UINT>(dirty_scratch_.size() * sizeof(RECT));
+            if (SUCCEEDED(dupl_->GetFrameDirtyRects(cap_bytes, dirty_scratch_.data(), &dirty_bytes))) {
+                const uint32_t count = std::min<uint32_t>(
+                    dirty_bytes / static_cast<UINT>(sizeof(RECT)),
+                    BMV_MAX_DIRTY_RECTS);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const RECT &r = dirty_scratch_[i];
+                    if (r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
+                        const uint32_t rx = std::min<uint32_t>(static_cast<uint32_t>(r.right), converter_.out_width());
+                        const uint32_t ry = std::min<uint32_t>(static_cast<uint32_t>(r.bottom), converter_.out_height());
+                        const uint32_t lx = static_cast<uint32_t>(r.left);
+                        const uint32_t ty = static_cast<uint32_t>(r.top);
+                        if (lx < rx && ty < ry) {
+                            dirty_rects[dirty_valid++] = {lx, ty, rx, ry};
+                        }
                     }
                 }
             }
         }
+
+        /*
+         * Copy DXGI swapchain surface directly into our private VRAM texture (straight into
+         * HwEncoder's vp_src_tex_ when encoding to eliminate a redundant 1080p VRAM copy)
+         * and IMMEDIATELY release AcquireNextFrame BEFORE VideoProcessor/NVENC/staging Map()!
+         */
+        D3D11_BOX copy_box{};
+        copy_box.left   = 0;
+        copy_box.top    = 0;
+        copy_box.front  = 0;
+        copy_box.right  = copy_w;
+        copy_box.bottom = copy_h;
+        copy_box.back   = 1;
+        context_->CopySubresourceRegion(copy_dst, 0, 0, 0, 0, desktop_tex.get(), 0, &copy_box);
+        desktop_tex.reset();
+        desktop_res.reset();
+        release_guard.release_now();
+
+        frame_timestamp_qpc = static_cast<uint64_t>(frame_info.LastPresentTime.QuadPart);
+        last_capture_qpc_   = now_qpc.QuadPart;
     }
-
-    /*
-     * Copy DXGI swapchain surface directly into our private VRAM texture (straight into
-     * HwEncoder's vp_src_tex_ when encoding to eliminate a redundant 1080p VRAM copy)
-     * and IMMEDIATELY release AcquireNextFrame BEFORE VideoProcessor/NVENC/staging Map()!
-     */
-    ID3D11Texture2D *copy_dst = (use_encoder_ && encoder_.input_bgra_texture() != nullptr)
-        ? encoder_.input_bgra_texture()
-        : capture_copy_tex_.get();
-    D3D11_BOX copy_box{};
-    copy_box.left   = 0;
-    copy_box.top    = 0;
-    copy_box.front  = 0;
-    copy_box.right  = use_encoder_ ? encoder_.out_width() : width_;
-    copy_box.bottom = use_encoder_ ? encoder_.out_height() : height_;
-    copy_box.back   = 1;
-    context_->CopySubresourceRegion(copy_dst, 0, 0, 0, 0, desktop_tex.get(), 0, &copy_box);
-    desktop_tex.reset();
-    desktop_res.reset();
-    release_guard.release_now();
-
-    last_capture_qpc_ = now_qpc.QuadPart;
 
     const uint64_t next_seq  = frame_seq_ + 1u;
     const uint32_t slot_idx  = static_cast<uint32_t>(next_seq % ring.slot_count());
@@ -653,7 +766,7 @@ CaptureStepResult DxgiCapture::capture_once(MemRing &ring, uint32_t timeout_ms) 
     auto *ctrl = bmv::control_block_rw(ring.chunk0());
     bmv_slot_desc_t desc{};
     desc.seq           = next_seq;
-    desc.timestamp_qpc = static_cast<uint64_t>(frame_info.LastPresentTime.QuadPart);
+    desc.timestamp_qpc = frame_timestamp_qpc;
 
     if (use_encoder_) {
         EncodedFrameInfo enc{};

@@ -44,6 +44,7 @@ std::wstring utf8_to_wide(const char *s) {
 
 void print_usage() {
     std::puts("Usage: bmv-guest [options]");
+    std::puts("  --capture dxgi|wgc|nvfbc      Capture backend (default: dxgi; wgc/nvfbc auto-fallback to dxgi)");
     std::puts("  --format nv12|bgra|h264|hevc  Pixel/codec format (default: nv12)");
     std::puts("  --bitrate <mbps>              HW encode bitrate in Mbps for h264/hevc (default: 25)");
     std::puts("  --gop <frames>                HW encode IDR keyframe interval (default: 30)");
@@ -102,6 +103,20 @@ int main(int argc, char **argv) {
             service_name = utf8_to_wide(argv[++i]);
         } else if (std::strcmp(argv[i], "--stop-event") == 0 && i + 1 < argc) {
             stop_event_name = utf8_to_wide(argv[++i]);
+        } else if (std::strcmp(argv[i], "--capture") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--capture");
+            forwarded_args.push_back(utf8_to_wide(val));
+            if (std::strcmp(val, "dxgi") == 0) {
+                cfg.capture = bmv::guest::CaptureBackend::Dxgi;
+            } else if (std::strcmp(val, "wgc") == 0) {
+                cfg.capture = bmv::guest::CaptureBackend::Wgc;
+            } else if (std::strcmp(val, "nvfbc") == 0) {
+                cfg.capture = bmv::guest::CaptureBackend::Nvfbc;
+            } else {
+                std::fprintf(stderr, "Unknown capture backend: %s (expected dxgi|wgc|nvfbc)\n", val);
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
             const char *val = argv[++i];
             forwarded_args.push_back(L"--format");

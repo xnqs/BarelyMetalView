@@ -4,6 +4,8 @@
 #include "hw_encoder.hpp"
 #include "mem_ring.hpp"
 #include "nv12_convert.hpp"
+#include "nvfbc_backend.hpp"
+#include "wgc_backend.hpp"
 
 #include <bmv/protocol.h>
 
@@ -19,16 +21,23 @@
 
 namespace bmv::guest {
 
+enum class CaptureBackend {
+    Dxgi,  /* DXGI Desktop Duplication (default; supports Secure Desktop & separate HW cursor) */
+    Wgc,   /* Windows.Graphics.Capture (free-threaded, Win10 1903+/Win11, auto-fallback to DXGI on Winlogon) */
+    Nvfbc  /* Opt-in NVIDIA Framebuffer Capture via NvFBC64.dll (Quadro/Workstation/vGPU; fallback to DXGI) */
+};
+
 struct CaptureConfig {
-    uint32_t     adapter_index = 0;
-    uint32_t     output_index  = 0;
-    bmv_format_t format        = BMV_FMT_RAW_NV12;
-    uint32_t     slot_count    = 4;
-    bool         enable_cursor = true;
-    PageMode     page_mode     = PageMode::Auto;
-    uint32_t     bitrate_mbps  = 25; /* Phase 2 H.264/HEVC target bitrate (Mbps) */
-    uint32_t     gop_frames    = 30; /* Phase 2 IDR keyframe interval in frames */
-    uint32_t     max_fps       = 0;  /* 0 = auto-pace to display refresh rate (prevents 300fps game GPU starvation) */
+    uint32_t       adapter_index = 0;
+    uint32_t       output_index  = 0;
+    bmv_format_t   format        = BMV_FMT_RAW_NV12;
+    CaptureBackend capture       = CaptureBackend::Dxgi;
+    uint32_t       slot_count    = 4;
+    bool           enable_cursor = true;
+    PageMode       page_mode     = PageMode::Auto;
+    uint32_t       bitrate_mbps  = 25; /* Phase 2 H.264/HEVC target bitrate (Mbps) */
+    uint32_t       gop_frames    = 30; /* Phase 2 IDR keyframe interval in frames */
+    uint32_t       max_fps       = 0;  /* 0 = auto-pace to display refresh rate (prevents 300fps game GPU starvation) */
 };
 
 enum class CaptureStepResult {
@@ -56,12 +65,14 @@ private:
     bool attach_capture_thread_to_input_desktop();
     bool input_desktop_changed() const;
     void update_cursor(const DXGI_OUTDUPL_FRAME_INFO &info, MemRing &ring);
+    void clear_separate_cursor_plane(MemRing &ring);
     void start_cursor_thread(MemRing &ring);
     void stop_cursor_thread() noexcept;
     void cursor_thread_loop(MemRing *ring);
 
-    CaptureConfig cfg_{};
-    int32_t       desktop_left_  = 0;
+    CaptureConfig  cfg_{};
+    CaptureBackend active_backend_ = CaptureBackend::Dxgi;
+    int32_t        desktop_left_   = 0;
     int32_t       desktop_top_   = 0;
     uint32_t      width_         = 0;
     uint32_t      height_        = 0;
@@ -95,9 +106,13 @@ private:
     ComPtr<IDXGIOutputDuplication> dupl_;
     ComPtr<ID3D11Texture2D>        capture_copy_tex_;
 
+    WgcBackend           wgc_;
+    NvfbcBackend         nvfbc_;
     FrameConverter       converter_;
     HwEncoder            encoder_;
     bool                 use_encoder_ = false;
+    bool                 logged_backend_ = false;
+    CaptureBackend       last_logged_backend_ = CaptureBackend::Dxgi;
     std::vector<uint8_t> cursor_scratch_;
     std::vector<RECT>    dirty_scratch_;
 };

@@ -3,7 +3,7 @@
 Stealth, zero-`ivshmem`, zero-socket, zero-kernel-driver display transport for the [**BarelyMetal**](https://github.com/xnqs/BarelyMetal) KVM/QEMU stack (**live-verified `0/84` in VMAware** on Windows 11 VFIO).
 
 - **Protocol (`protocol/`):** Shared C11/C++20 ABI wire layout (`protocol.h` + `seqlock.hpp`) using a zero-static-string 192-bit `mix64` chunk invariant, automatic `2 MiB` (`MEM_LARGE_PAGES`) / `4 KiB` chunk support, single-page 2 MiB inline ring (`total_chunks == 1`) for encoded streams, quad-buffered frame seqlock, and odd/even `cursor_seq` seqlock.
-- **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via DXGI Desktop Duplication (supporting NVIDIA, AMD, and Intel GPUs in **Single-Page 2 MiB Hardware H.264/HEVC** via D3D11 VideoProcessor + Media Foundation HW MFT, or **Raw NV12 / BGRA**), with immediate `ReleaseFrame()` + paced capture (zero 3D game jitter), independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`), adaptive `GetCursorPos()` thread (250 Hz desktop / 60 Hz hidden in-game), `PerMonitorV2` DPI manifest, and early-boot `LocalSystem` service (capturing Logon, Lock, `Ctrl+Alt+Del`, and UAC).
+- **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via **DXGI Desktop Duplication** (`--capture dxgi`, default), **Windows Graphics Capture** (`--capture wgc`, Win10 1903+/Win11 free-threaded, zero yellow border on Win11, automatic DXGI fallback on Secure Desktop), or opt-in **NVIDIA Framebuffer Capture** (`--capture nvfbc`, dynamic `NvFBC64.dll` loader for Quadro/RTX Workstation/GRID/vGPU with automatic DXGI fallback), supporting NVIDIA, AMD, and Intel GPUs in **Single-Page 2 MiB Hardware H.264/HEVC** via D3D11 VideoProcessor + Media Foundation HW MFT, or **Raw NV12 / BGRA**, with immediate `ReleaseFrame()` + paced capture (zero 3D game jitter), independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`), adaptive `GetCursorPos()` thread (250 Hz desktop / 60 Hz hidden in-game), `PerMonitorV2` DPI manifest, and early-boot `LocalSystem` service (capturing Logon, Lock, `Ctrl+Alt+Del`, and UAC).
 - **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), decodes H.264/HEVC via **FFmpeg VA-API / NVDEC** (with low-latency CPU fallback) using in-order ring draining, auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, single-pass hardware cursor XOR compositing, and an atmospheric dark-blue idle starfield with a `"Waiting for guest..."` HUD).
 
 ---
@@ -72,6 +72,7 @@ No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES`
 ```powershell
 .\bmv-guest.exe --format hevc
 # Options:
+#   --capture dxgi|wgc|nvfbc      Capture backend (default: dxgi; wgc/nvfbc auto-fallback to dxgi)
 #   --format nv12|bgra|h264|hevc  Pixel/codec format (default: nv12)
 #   --bitrate <mbps>              HW encode bitrate in Mbps for h264/hevc (default: 25)
 #   --gop <frames>                HW encode IDR keyframe interval (default: 30)
