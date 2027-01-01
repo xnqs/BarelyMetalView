@@ -3,6 +3,7 @@
 #include <bmv/seqlock.hpp>
 
 #include <codecapi.h>
+#include <dxgi.h>
 #include <mferror.h>
 #include <objbase.h>
 
@@ -73,6 +74,10 @@ bool HwEncoder::is_annexb_keyframe(const uint8_t *data, size_t len, bmv_format_t
 }
 
 void HwEncoder::reset() noexcept {
+    nvenc_.reset();
+    amf_.reset();
+    active_backend_ = EncoderBackend::MediaFoundation;
+
     if (mft_) {
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -435,7 +440,10 @@ bool HwEncoder::initialize(ID3D11Device *device,
                            uint32_t refresh_mhz,
                            bmv_format_t format,
                            uint32_t bitrate_mbps,
-                           uint32_t gop_frames) {
+                           uint32_t gop_frames,
+                           EncoderBackend backend,
+                           bool enable_intra_refresh,
+                           uint32_t preset_level) {
     reset();
     if (device == nullptr || context == nullptr ||
         !bmv_format_is_encoded(static_cast<uint32_t>(format))) {
@@ -451,6 +459,44 @@ bool HwEncoder::initialize(ID3D11Device *device,
 
     format_     = format;
     gop_frames_ = std::max<uint32_t>(gop_frames, 1u);
+
+    /* Query GPU vendor ID for native NVENC (0x10DE) / AMD AMF (0x1002) dispatch */
+    UINT vendor_id = 0;
+    {
+        ComPtr<IDXGIDevice> dxgi_dev;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), dxgi_dev.put_void())) &&
+            dxgi_dev && SUCCEEDED(dxgi_dev->GetAdapter(adapter.put())) && adapter &&
+            SUCCEEDED(adapter->GetDesc(&desc))) {
+            vendor_id = desc.VendorId;
+        }
+    }
+
+    const bool try_nvenc =
+        (backend == EncoderBackend::Nvenc) ||
+        (backend == EncoderBackend::Auto && vendor_id == 0x10DEu);
+    const bool try_amf =
+        (backend == EncoderBackend::Amf) ||
+        (backend == EncoderBackend::Auto && vendor_id == 0x1002u);
+
+    if (try_nvenc) {
+        if (nvenc_.initialize(device, out_width_, out_height_, refresh_mhz,
+                              format_, bitrate_mbps, gop_frames_, enable_intra_refresh, preset_level)) {
+            active_backend_ = EncoderBackend::Nvenc;
+            return true;
+        }
+        std::fprintf(stderr,
+                     "[bmv-guest] Native NVENC unavailable; falling back to Media Foundation MFT\n");
+    } else if (try_amf) {
+        if (amf_.initialize(device, out_width_, out_height_, refresh_mhz,
+                            format_, bitrate_mbps, gop_frames_, enable_intra_refresh, preset_level)) {
+            active_backend_ = EncoderBackend::Amf;
+            return true;
+        }
+        std::fprintf(stderr,
+                     "[bmv-guest] Native AMF unavailable; falling back to Media Foundation MFT\n");
+    }
 
     const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(co_hr)) {
@@ -468,6 +514,7 @@ bool HwEncoder::initialize(ID3D11Device *device,
         reset();
         return false;
     }
+    active_backend_ = EncoderBackend::MediaFoundation;
     return true;
 }
 
@@ -571,6 +618,14 @@ bool HwEncoder::encode_to_ring(ID3D11DeviceContext *ctx,
                                bool is_4k,
                                uint64_t slot_virtual_offset,
                                EncodedFrameInfo &out_info) {
+    if (active_backend_ == EncoderBackend::Nvenc) {
+        return nvenc_.encode_to_ring(
+            ctx, src_tex, chunks, inline_chunk0, is_4k, slot_virtual_offset, out_info);
+    }
+    if (active_backend_ == EncoderBackend::Amf) {
+        return amf_.encode_to_ring(
+            ctx, src_tex, chunks, inline_chunk0, is_4k, slot_virtual_offset, out_info);
+    }
     if (ctx == nullptr || src_tex == nullptr || !mft_ || !vp_) {
         return false;
     }

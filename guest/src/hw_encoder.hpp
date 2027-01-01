@@ -1,6 +1,8 @@
 #pragma once
 
+#include "amf_encoder.hpp"
 #include "com_ptr.hpp"
+#include "nvenc_encoder.hpp"
 
 #include <bmv/protocol.h>
 
@@ -16,6 +18,13 @@
 
 namespace bmv::guest {
 
+enum class EncoderBackend {
+    Auto,            /* Auto-select native NVENC (NVIDIA) or AMF (AMD), fallback to Media Foundation MFT */
+    Nvenc,           /* Prefer native NVIDIA nvEncodeAPI64.dll (fallback to MF MFT) */
+    Amf,             /* Prefer native AMD amfrt64.dll (fallback to MF MFT) */
+    MediaFoundation  /* Force D3D11 VideoProcessor + Media Foundation HW MFT */
+};
+
 struct EncodedFrameInfo {
     uint32_t width         = 0;
     uint32_t height        = 0;
@@ -24,8 +33,10 @@ struct EncodedFrameInfo {
 };
 
 /*
- * Vendor-agnostic Windows hardware video encoder (NVIDIA NVENC, AMD AMF, Intel QSV)
- * built on D3D11 VideoProcessor (VRAM BGRA -> NV12) + Media Foundation Hardware MFT.
+ * Hardware video encoder facade supporting:
+ * - Direct native NVIDIA NVENC (nvEncodeAPI64.dll, direct BGRA input, zero VideoProcessorBlt, CIR)
+ * - Direct native AMD AMF (amfrt64.dll, direct BGRA input, zero VideoProcessorBlt, CIR)
+ * - Vendor-agnostic fallback via D3D11 VideoProcessor (BGRA -> NV12) + Media Foundation HW MFT (Intel QSV, etc.)
  * Emits low-latency Annex-B H.264 / HEVC directly into Chunk 0's inline ring (1 x 2 MiB page).
  */
 class HwEncoder {
@@ -43,20 +54,40 @@ public:
                     uint32_t refresh_mhz,
                     bmv_format_t format,
                     uint32_t bitrate_mbps,
-                    uint32_t gop_frames);
+                    uint32_t gop_frames,
+                    EncoderBackend backend = EncoderBackend::Auto,
+                    bool enable_intra_refresh = true,
+                    uint32_t preset_level = 3);
 
     void reset() noexcept;
+    void force_keyframe() noexcept {
+        if (active_backend_ == EncoderBackend::Nvenc) {
+            nvenc_.force_keyframe();
+        } else if (active_backend_ == EncoderBackend::Amf) {
+            amf_.force_keyframe();
+        } else {
+            force_next_idr_ = true;
+        }
+    }
 
     uint32_t out_width() const noexcept { return out_width_; }
     uint32_t out_height() const noexcept { return out_height_; }
     uint32_t slot_bytes() const noexcept { return BMV_ENCODED_SLOT_BYTES; }
     bmv_format_t format() const noexcept { return format_; }
-    ID3D11Texture2D *input_bgra_texture() const noexcept { return vp_src_tex_.get(); }
+    EncoderBackend active_backend() const noexcept { return active_backend_; }
+    ID3D11Texture2D *input_bgra_texture() const noexcept {
+        if (active_backend_ == EncoderBackend::Nvenc) {
+            return nvenc_.input_bgra_texture();
+        }
+        if (active_backend_ == EncoderBackend::Amf) {
+            return amf_.input_bgra_texture();
+        }
+        return vp_src_tex_.get();
+    }
 
     /*
-     * Runs VRAM VideoProcessor (vp_src_tex_ -> triple-buffered NV12), hardware-encodes to
-     * Annex-B H.264/HEVC, and writes the bitstream into the ring. If `src_tex != vp_src_tex_`,
-     * copies `src_tex` into `vp_src_tex_` first.
+     * Hardware-encodes `src_tex` (BGRA) to Annex-B H.264/HEVC directly into the ring.
+     * Native NVENC/AMF feed BGRA straight into encoder silicon; MF MFT runs VideoProcessorBlt first.
      */
     bool encode_to_ring(ID3D11DeviceContext *ctx,
                         ID3D11Texture2D *src_tex,
@@ -79,6 +110,10 @@ private:
                       EncodedFrameInfo &out_info);
 
     static bool is_annexb_keyframe(const uint8_t *data, size_t len, bmv_format_t fmt) noexcept;
+
+    EncoderBackend active_backend_ = EncoderBackend::MediaFoundation;
+    NvencEncoder   nvenc_;
+    AmfEncoder     amf_;
 
     bool         mf_started_  = false;
     bool         com_inited_  = false;

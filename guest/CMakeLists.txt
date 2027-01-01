@@ -6,12 +6,20 @@ add_executable(bmv-guest
     src/main.cpp
     src/mem_ring.cpp
     src/nv12_convert.cpp
+    src/nvenc_encoder.cpp
+    src/amf_encoder.cpp
     src/hw_encoder.cpp
     src/wgc_backend.cpp
     src/nvfbc_backend.cpp
     src/dxgi_capture.cpp
     src/service.cpp
     src/bmv_guest.rc
+)
+
+# Vendored MIT-licensed header-only upstream NVENC 12.1 and AMD AMF headers (dynamically loaded at runtime)
+target_include_directories(bmv-guest SYSTEM PRIVATE
+    "${CMAKE_SOURCE_DIR}/third_party/nvenc"
+    "${CMAKE_SOURCE_DIR}/third_party/amf"
 )
 
 if(BMV_NVFBC_SDK_DIR AND EXISTS "${BMV_NVFBC_SDK_DIR}/NvFBC/nvFBC.h")

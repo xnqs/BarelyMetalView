@@ -46,8 +46,11 @@ void print_usage() {
     std::puts("Usage: bmv-guest [options]");
     std::puts("  --capture dxgi|wgc|nvfbc      Capture backend (default: dxgi; wgc/nvfbc auto-fallback to dxgi)");
     std::puts("  --format nv12|bgra|h264|hevc  Pixel/codec format (default: nv12)");
+    std::puts("  --encoder auto|nvenc|amf|mf   HW encoder backend for h264/hevc (default: auto = native NVENC/AMF)");
+    std::puts("  --preset p1..p7               Native NVENC/AMF quality preset (default: p3; p1=fastest, p7=highest)");
+    std::puts("  --no-intra-refresh            Disable Cyclic Intra-Refresh (CIR) on native NVENC/AMF");
     std::puts("  --bitrate <mbps>              HW encode bitrate in Mbps for h264/hevc (default: 25)");
-    std::puts("  --gop <frames>                HW encode IDR keyframe interval (default: 30)");
+    std::puts("  --gop <frames>                HW encode IDR/CIR interval in frames (default: 30)");
     std::puts("  --max-fps <hz>                Cap capture FPS (default: 0 = display refresh rate)");
     std::puts("  --pages auto|2m|4k            Backing page size (default: auto = 2m with 4k fallback)");
     std::puts("  --adapter <idx>               DXGI adapter index (default: 0)");
@@ -133,6 +136,36 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "Unknown format: %s (expected nv12|bgra|h264|hevc)\n", val);
                 return 1;
             }
+        } else if (std::strcmp(argv[i], "--encoder") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--encoder");
+            forwarded_args.push_back(utf8_to_wide(val));
+            if (std::strcmp(val, "auto") == 0) {
+                cfg.encoder = bmv::guest::EncoderBackend::Auto;
+            } else if (std::strcmp(val, "nvenc") == 0) {
+                cfg.encoder = bmv::guest::EncoderBackend::Nvenc;
+            } else if (std::strcmp(val, "amf") == 0) {
+                cfg.encoder = bmv::guest::EncoderBackend::Amf;
+            } else if (std::strcmp(val, "mf") == 0) {
+                cfg.encoder = bmv::guest::EncoderBackend::MediaFoundation;
+            } else {
+                std::fprintf(stderr, "Unknown encoder: %s (expected auto|nvenc|amf|mf)\n", val);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--preset");
+            forwarded_args.push_back(utf8_to_wide(val));
+            const char *digits = (val[0] == 'p' || val[0] == 'P') ? (val + 1) : val;
+            const unsigned long parsed = std::strtoul(digits, nullptr, 10);
+            if (parsed < 1ul || parsed > 7ul) {
+                std::fprintf(stderr, "Invalid preset: %s (expected p1..p7 or 1..7)\n", val);
+                return 1;
+            }
+            cfg.preset_level = static_cast<uint32_t>(parsed);
+        } else if (std::strcmp(argv[i], "--no-intra-refresh") == 0) {
+            forwarded_args.push_back(L"--no-intra-refresh");
+            cfg.intra_refresh = false;
         } else if (std::strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
             const char *val = argv[++i];
             forwarded_args.push_back(L"--bitrate");
@@ -209,6 +242,19 @@ int main(int argc, char **argv) {
 
     if (mode == RunMode::Interactive) {
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        /*
+         * Disable Windows Console QuickEdit Mode so clicking the PowerShell/cmd window
+         * while alt-tabbing can never pause stdout and deadlock bmv-guest inside std::printf.
+         */
+        HANDLE stdin_h = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD con_mode = 0;
+        if (stdin_h != nullptr && stdin_h != INVALID_HANDLE_VALUE &&
+            GetConsoleMode(stdin_h, &con_mode)) {
+            constexpr DWORD kQuickEdit     = 0x0040u; /* ENABLE_QUICK_EDIT_MODE */
+            constexpr DWORD kExtendedFlags = 0x0080u; /* ENABLE_EXTENDED_FLAGS */
+            SetConsoleMode(stdin_h, (con_mode & ~kQuickEdit) | kExtendedFlags);
+        }
     }
 
     bmv::guest::MemRing ring;

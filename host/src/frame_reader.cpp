@@ -107,13 +107,34 @@ PollStatus FrameReader::poll(const RamScanner &scanner,
     if (latest_seq > last_frame_seq_ && latest_seq > 0u) {
         /*
          * For raw frames (BGRA/NV12), jump directly to latest_seq for minimum latency.
-         * For encoded video (H.264/HEVC), consume IN-ORDER (last_frame_seq_ + 1) whenever
-         * still buffered in the ring so we never skip a P-frame and stall waiting for IDR!
+         * For encoded video (H.264/HEVC):
+         *  - Consume IN-ORDER (last_frame_seq_ + 1) whenever still buffered in the ring
+         *    ((latest_seq - last_frame_seq_) <= slot_count - 1) so 3-frame bursts in a 4-slot
+         *    ring never trigger needless P-frame skips / IDR stalls.
+         *  - On initial attach (last_frame_seq_ == 0), inspect buffered slots newest->oldest
+         *    so an already-buffered IDR is picked up immediately.
          */
         uint64_t target_seq = latest_seq;
-        if (is_encoded && last_frame_seq_ > 0u &&
-            (latest_seq - last_frame_seq_) < (slot_count - 1u)) {
-            target_seq = last_frame_seq_ + 1u;
+        if (is_encoded) {
+            if (last_frame_seq_ > 0u &&
+                (latest_seq - last_frame_seq_) <= (slot_count - 1u)) {
+                target_seq = last_frame_seq_ + 1u;
+            } else {
+                const uint32_t max_back = (slot_count > 1u) ? (slot_count - 1u) : 0u;
+                for (uint32_t back = 0; back < max_back && latest_seq > back; ++back) {
+                    const uint64_t cand_seq = latest_seq - back;
+                    if (cand_seq <= last_frame_seq_) {
+                        break;
+                    }
+                    const uint32_t cidx  = static_cast<uint32_t>(cand_seq % slot_count);
+                    const auto     csnap = bmv::snapshot_pod(&ctrl_ro->slots[cidx]);
+                    if (csnap.seq == cand_seq &&
+                        (csnap.flags & BMV_SLOT_FLAG_KEYFRAME) != 0u) {
+                        target_seq = cand_seq;
+                        break;
+                    }
+                }
+            }
         }
 
         const uint32_t slot_idx = static_cast<uint32_t>(target_seq % slot_count);

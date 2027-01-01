@@ -262,6 +262,15 @@ bool VideoDecoder::decode_packet(const FrameOutput &encoded_in) {
     const int recv = avcodec_receive_frame(ctx_, frame_);
     if (recv < 0) {
         has_frame_ = false;
+        if (recv == AVERROR(EAGAIN)) {
+            static bool logged_eagain = false;
+            if (!logged_eagain) {
+                std::fprintf(stderr,
+                             "[bmv-host] Note: decoder buffered a frame (EAGAIN, has_b_frames=%d)\n",
+                             ctx_->has_b_frames);
+                logged_eagain = true;
+            }
+        }
         return false;
     }
 

@@ -32,6 +32,9 @@ struct CaptureConfig {
     uint32_t       output_index  = 0;
     bmv_format_t   format        = BMV_FMT_RAW_NV12;
     CaptureBackend capture       = CaptureBackend::Dxgi;
+    EncoderBackend encoder       = EncoderBackend::Auto;
+    bool           intra_refresh = true; /* Enable Cyclic Intra-Refresh on native NVENC/AMF */
+    uint32_t       preset_level  = 3;    /* Native NVENC P1..P7 / AMF quality tier (default: 3 = P3) */
     uint32_t       slot_count    = 4;
     bool           enable_cursor = true;
     PageMode       page_mode     = PageMode::Auto;
@@ -80,13 +83,19 @@ private:
     uint64_t      frame_seq_        = 0;
     uint64_t      cursor_seq_       = 0; /* always even when stable; odd while writing */
     uint64_t      shape_seq_        = 0;
-    int64_t       qpc_freq_         = 1;
-    int64_t       last_capture_qpc_ = 0;
-    int64_t       min_frame_qpc_    = 0;
-    HANDLE        pace_timer_       = nullptr;
-    uint32_t      idle_timeouts_    = 0;
-    bool          first_frame_   = true;
-    bool          logged_denied_ = false;
+    int64_t       qpc_freq_               = 1;
+    int64_t       last_capture_qpc_       = 0;
+    int64_t       last_publish_qpc_       = 0;
+    int64_t       last_idr_qpc_           = 0;
+    int64_t       min_frame_qpc_          = 0;
+    HANDLE        pace_timer_             = nullptr;
+    uint32_t      idle_timeouts_          = 0;
+    uint32_t      encode_retry_count_     = 0;
+    bool          first_frame_            = true;
+    bool          has_cached_frame_       = false;
+    bool          pending_encode_retry_   = false;
+    bool          last_published_was_idr_ = false;
+    bool          logged_denied_          = false;
     HDESK         held_desktop_  = nullptr;
     std::wstring  desktop_name_;
 
