@@ -30,6 +30,7 @@ void print_usage() {
     std::puts("  --borderless         Desktop-sized borderless window (Shift+F11; avoids X11 flip queue lag)");
     std::puts("  --vsync              Enable GL swap interval 1 (default: 0)");
     std::puts("  --sw-decode          Force CPU software decode for H.264/HEVC (default: VA-API/NVDEC)");
+    std::puts("  --no-dmabuf          Disable VA-API -> EGLImage zero-copy DMA-BUF interop (use PBO upload)");
     std::puts("  --pin-core <cpu>     Pin host viewer thread to a housekeeping CPU core");
     std::puts("  --help               Show this help");
 }
@@ -76,6 +77,8 @@ int main(int argc, char **argv) {
             rcfg.vsync = true;
         } else if (std::strcmp(argv[i], "--sw-decode") == 0) {
             sw_decode = true;
+        } else if (std::strcmp(argv[i], "--no-dmabuf") == 0) {
+            rcfg.enable_dmabuf = false;
         } else if (std::strcmp(argv[i], "--pin-core") == 0 && i + 1 < argc) {
             pin_core = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
         } else {
@@ -201,7 +204,7 @@ int main(int argc, char **argv) {
                     if (decoder.active_codec() != fmt) {
                         decoder.initialize(fmt, sw_decode);
                     }
-                    if (decoder.decode(frame_out, decoded_out, decoded_limited)) {
+                    if (decoder.decode_packet(frame_out)) {
                         has_decoded_ready = true;
                     }
                 } else {
@@ -216,9 +219,22 @@ int main(int argc, char **argv) {
         }
 
         if (has_decoded_ready) {
-            renderer.upload_frame(decoded_out, decoded_limited);
-            present_now    = true;
-            pending_cursor = false;
+            bool uploaded_zero_copy = false;
+            if (renderer.supports_dmabuf() && decoder.has_vaapi_frame()) {
+                bmv::host::DmabufFrame dmabuf;
+                if (decoder.export_vaapi_dmabuf(dmabuf) &&
+                    renderer.upload_dmabuf_frame(std::move(dmabuf))) {
+                    uploaded_zero_copy = true;
+                }
+            }
+            if (!uploaded_zero_copy && decoder.download_to_cpu(decoded_out, decoded_limited)) {
+                renderer.upload_frame(decoded_out, decoded_limited);
+                uploaded_zero_copy = true;
+            }
+            if (uploaded_zero_copy) {
+                present_now    = true;
+                pending_cursor = false;
+            }
         }
 
         /*

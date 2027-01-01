@@ -4,6 +4,12 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixfmt.h>
+#ifdef BMV_HAVE_VAAPI_DMABUF
+#include <libavutil/hwcontext_vaapi.h>
+#include <libdrm/drm_fourcc.h>
+#include <va/va.h>
+#include <va/va_drmcommon.h>
+#endif
 }
 
 #include <cstdio>
@@ -23,6 +29,15 @@ enum AVPixelFormat select_hw_pix_fmt(AVCodecContext *ctx, const enum AVPixelForm
     }
     return pix_fmts[0];
 }
+
+#ifdef BMV_HAVE_VAAPI_DMABUF
+void release_avframe_ref(void *ptr) noexcept {
+    if (ptr != nullptr) {
+        auto *f = static_cast<AVFrame *>(ptr);
+        av_frame_free(&f);
+    }
+}
+#endif
 
 void copy_nv12_planes(const AVFrame *src, FrameOutput &dst) {
     const uint32_t w = static_cast<uint32_t>(src->width);
@@ -91,13 +106,19 @@ void VideoDecoder::shutdown() noexcept {
     }
     codec_fmt_  = BMV_FMT_NONE;
     hw_pix_fmt_ = AV_PIX_FMT_NONE;
+    has_frame_  = false;
+    frame_seq_  = 0;
     synced_     = false;
     last_seq_   = 0;
 }
 
 void VideoDecoder::reset_sync() noexcept {
-    synced_   = false;
-    last_seq_ = 0;
+    has_frame_ = false;
+    synced_    = false;
+    last_seq_  = 0;
+    if (frame_ != nullptr) {
+        av_frame_unref(frame_);
+    }
     if (ctx_ != nullptr) {
         avcodec_flush_buffers(ctx_);
     }
@@ -137,7 +158,7 @@ bool VideoDecoder::try_init_hw(int av_hw_type, const char *label) {
         return false;
     }
 
-    hw_pix_fmt_        = static_cast<int>(found_fmt);
+    hw_pix_fmt_         = static_cast<int>(found_fmt);
     ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
     ctx_->opaque        = reinterpret_cast<void *>(static_cast<intptr_t>(found_fmt));
     ctx_->get_format    = select_hw_pix_fmt;
@@ -205,10 +226,7 @@ bool VideoDecoder::initialize(bmv_format_t codec_fmt, bool force_software) {
     return true;
 }
 
-bool VideoDecoder::decode(const FrameOutput &encoded_in,
-                          FrameOutput &decoded_out,
-                          bool &out_limited_range) {
-    decoded_out.updated = false;
+bool VideoDecoder::decode_packet(const FrameOutput &encoded_in) {
     if (ctx_ == nullptr || encoded_in.desc.payload_bytes == 0u) {
         return false;
     }
@@ -234,13 +252,138 @@ bool VideoDecoder::decode(const FrameOutput &encoded_in,
     pkt_->size = static_cast<int>(encoded_in.desc.payload_bytes);
 
     if (avcodec_send_packet(ctx_, pkt_) < 0) {
-        synced_ = false;
+        synced_    = false;
+        has_frame_ = false;
         avcodec_flush_buffers(ctx_);
         return false;
     }
 
+    av_frame_unref(frame_);
     const int recv = avcodec_receive_frame(ctx_, frame_);
     if (recv < 0) {
+        has_frame_ = false;
+        return false;
+    }
+
+    has_frame_ = true;
+    frame_seq_ = encoded_in.desc.seq;
+    return true;
+}
+
+bool VideoDecoder::has_vaapi_frame() const noexcept {
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    return has_frame_ && frame_ != nullptr && hw_device_ctx_ != nullptr &&
+           hw_pix_fmt_ == static_cast<int>(AV_PIX_FMT_VAAPI) &&
+           frame_->format == AV_PIX_FMT_VAAPI;
+#else
+    return false;
+#endif
+}
+
+bool VideoDecoder::export_vaapi_dmabuf(DmabufFrame &out_dmabuf) {
+    out_dmabuf.release();
+#ifndef BMV_HAVE_VAAPI_DMABUF
+    return false;
+#else
+    if (!has_vaapi_frame()) {
+        return false;
+    }
+
+    auto *dev_ctx = reinterpret_cast<AVHWDeviceContext *>(hw_device_ctx_->data);
+    if (dev_ctx == nullptr || dev_ctx->hwctx == nullptr) {
+        return false;
+    }
+    auto *va_ctx = static_cast<AVVAAPIDeviceContext *>(dev_ctx->hwctx);
+    if (va_ctx->display == nullptr) {
+        return false;
+    }
+
+    const VASurfaceID surface_id =
+        static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame_->data[3]));
+    if (surface_id == VA_INVALID_SURFACE) {
+        return false;
+    }
+
+    VADRMPRIMESurfaceDescriptor prime{};
+    const VAStatus st = vaExportSurfaceHandle(
+        va_ctx->display,
+        surface_id,
+        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+        &prime);
+    if (st != VA_STATUS_SUCCESS) {
+        return false;
+    }
+
+    /* Transfer FD ownership into RAII DmabufFrame immediately so early returns never leak FDs */
+    const uint32_t obj_count = (prime.num_objects <= 4u) ? prime.num_objects : 4u;
+    out_dmabuf.num_fds = obj_count;
+    for (uint32_t i = 0; i < obj_count; ++i) {
+        out_dmabuf.fds[i] = prime.objects[i].fd;
+    }
+
+    if (prime.num_layers != 2u || prime.width == 0u || prime.height == 0u ||
+        frame_->width <= 0 || frame_->height <= 0) {
+        out_dmabuf.release();
+        return false;
+    }
+
+    /* Expect NV12 separate layers: Layer 0 = R8 (Y), Layer 1 = GR88 (UV) */
+    if (prime.layers[0].drm_format != DRM_FORMAT_R8 ||
+        prime.layers[1].drm_format != DRM_FORMAT_GR88) {
+        out_dmabuf.release();
+        return false;
+    }
+
+    out_dmabuf.display_width  = static_cast<uint32_t>(frame_->width);
+    out_dmabuf.display_height = static_cast<uint32_t>(frame_->height);
+    out_dmabuf.surface_width  = prime.width;
+    out_dmabuf.surface_height = prime.height;
+    out_dmabuf.limited_range  = (frame_->color_range != AVCOL_RANGE_JPEG);
+    out_dmabuf.num_layers     = 2u;
+
+    for (uint32_t l = 0; l < 2u; ++l) {
+        const auto &src_layer = prime.layers[l];
+        if (src_layer.num_planes == 0u || src_layer.num_planes > 4u) {
+            out_dmabuf.release();
+            return false;
+        }
+        auto &dst_layer      = out_dmabuf.layers[l];
+        dst_layer.drm_format = src_layer.drm_format;
+        dst_layer.width      = (l == 0u) ? prime.width : (prime.width / 2u);
+        dst_layer.height     = (l == 0u) ? prime.height : (prime.height / 2u);
+        dst_layer.num_planes = src_layer.num_planes;
+
+        for (uint32_t p = 0; p < src_layer.num_planes; ++p) {
+            const uint32_t oidx = src_layer.object_index[p];
+            if (oidx >= obj_count || prime.objects[oidx].fd < 0) {
+                out_dmabuf.release();
+                return false;
+            }
+            auto &dp    = dst_layer.planes[p];
+            dp.fd       = prime.objects[oidx].fd;
+            dp.offset   = src_layer.offset[p];
+            dp.pitch    = src_layer.pitch[p];
+            dp.modifier = prime.objects[oidx].drm_format_modifier;
+            dp.has_mod  = (dp.modifier != DRM_FORMAT_MOD_INVALID);
+        }
+    }
+
+    /* Hold a reference to the AVFrame so FFmpeg's VA-API pool won't recycle this surface while GL samples it */
+    AVFrame *ref = av_frame_clone(frame_);
+    if (ref == nullptr) {
+        out_dmabuf.release();
+        return false;
+    }
+    out_dmabuf.owner_ref     = ref;
+    out_dmabuf.owner_release = release_avframe_ref;
+    return true;
+#endif
+}
+
+bool VideoDecoder::download_to_cpu(FrameOutput &decoded_out, bool &out_limited_range) {
+    decoded_out.updated = false;
+    if (!has_frame_ || frame_ == nullptr) {
         return false;
     }
 
@@ -249,7 +392,6 @@ bool VideoDecoder::decode(const FrameOutput &encoded_in,
         av_frame_unref(sw_frame_);
         sw_frame_->format = AV_PIX_FMT_NV12;
         if (av_hwframe_transfer_data(sw_frame_, frame_, 0) < 0) {
-            av_frame_unref(frame_);
             return false;
         }
         sw_frame_->color_range = frame_->color_range;
@@ -259,16 +401,13 @@ bool VideoDecoder::decode(const FrameOutput &encoded_in,
     if (src->format != AV_PIX_FMT_NV12 &&
         src->format != AV_PIX_FMT_YUV420P &&
         src->format != AV_PIX_FMT_YUVJ420P) {
-        av_frame_unref(frame_);
         return false;
     }
 
     out_limited_range = (src->color_range != AVCOL_RANGE_JPEG &&
                          src->format != AV_PIX_FMT_YUVJ420P);
     copy_nv12_planes(src, decoded_out);
-    decoded_out.desc.seq = encoded_in.desc.seq;
-
-    av_frame_unref(frame_);
+    decoded_out.desc.seq = frame_seq_;
     return true;
 }
 

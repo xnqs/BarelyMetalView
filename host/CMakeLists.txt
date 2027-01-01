@@ -3,6 +3,8 @@ pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET gl)
 pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
 pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
+pkg_check_modules(LIBVA IMPORTED_TARGET libva)
+pkg_check_modules(EGL IMPORTED_TARGET egl)
 
 add_executable(bmv-host
     src/main.cpp
@@ -20,6 +22,14 @@ target_link_libraries(bmv-host PRIVATE
     PkgConfig::AVUTIL
     pthread
 )
+
+if(LIBVA_FOUND AND EGL_FOUND)
+    target_link_libraries(bmv-host PRIVATE PkgConfig::LIBVA PkgConfig::EGL)
+    target_compile_definitions(bmv-host PRIVATE BMV_HAVE_VAAPI_DMABUF=1)
+    message(STATUS "bmv-host: VA-API -> EGL/OpenGL DMA-BUF zero-copy interop ENABLED")
+else()
+    message(STATUS "bmv-host: libva or egl not found; using PBO upload path")
+endif()
 
 bmv_apply_warnings(bmv-host)
 bmv_apply_sanitizers(bmv-host)

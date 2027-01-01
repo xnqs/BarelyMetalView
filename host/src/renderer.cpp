@@ -42,6 +42,8 @@ uniform sampler2D u_tex_idle_text;
 
 uniform int   u_format;
 uniform int   u_limited_range;
+uniform vec2  u_uv_scale;
+uniform vec2  u_uv_max;
 uniform vec2  u_desktop_size;
 uniform int   u_cursor_enabled;
 uniform vec2  u_cursor_pos;
@@ -175,8 +177,9 @@ void main() {
     if (u_format == 1) {
         rgb = texture(u_tex_bgra, v_uv).rgb;
     } else if (u_format == 2) {
-        float y = texture(u_tex_y, v_uv).r;
-        vec2 uv = texture(u_tex_uv, v_uv).rg;
+        vec2 sample_uv = min(v_uv * u_uv_scale, u_uv_max);
+        float y = texture(u_tex_y, sample_uv).r;
+        vec2 uv = texture(u_tex_uv, sample_uv).rg;
         if (u_limited_range != 0) {
             /* Studio BT.709 (16..235 Y, 16..240 UV) for hardware-decoded H.264/HEVC */
             y  = (y - 0.0627451) * 1.16438356;
@@ -233,8 +236,105 @@ Renderer::~Renderer() {
     shutdown();
 }
 
+void Renderer::release_prev_dmabuf() noexcept {
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    if (egl_display_ != EGL_NO_DISPLAY && egl_destroy_image_ != nullptr) {
+        if (prev_dmabuf_img_y_ != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, prev_dmabuf_img_y_);
+            prev_dmabuf_img_y_ = EGL_NO_IMAGE_KHR;
+        }
+        if (prev_dmabuf_img_uv_ != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, prev_dmabuf_img_uv_);
+            prev_dmabuf_img_uv_ = EGL_NO_IMAGE_KHR;
+        }
+    }
+#endif
+    prev_dmabuf_frame_.release();
+}
+
+void Renderer::release_all_dmabuf() noexcept {
+    if (frame_fence_ != nullptr && gl_.ClientWaitSync && gl_.DeleteSync) {
+        gl_.ClientWaitSync(frame_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_C(50000000));
+        gl_.DeleteSync(frame_fence_);
+        frame_fence_ = nullptr;
+    }
+    release_prev_dmabuf();
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    if (egl_display_ != EGL_NO_DISPLAY && egl_destroy_image_ != nullptr) {
+        if (dmabuf_img_y_ != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, dmabuf_img_y_);
+            dmabuf_img_y_ = EGL_NO_IMAGE_KHR;
+        }
+        if (dmabuf_img_uv_ != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, dmabuf_img_uv_);
+            dmabuf_img_uv_ = EGL_NO_IMAGE_KHR;
+        }
+    }
+#endif
+    active_dmabuf_frame_.release();
+    using_dmabuf_ = false;
+    uv_scale_x_   = 1.0f;
+    uv_scale_y_   = 1.0f;
+    uv_max_x_     = 1.0f;
+    uv_max_y_     = 1.0f;
+}
+
+void Renderer::init_dmabuf_interop() {
+    dmabuf_supported_     = false;
+    has_dmabuf_modifiers_ = false;
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    egl_display_ = eglGetCurrentDisplay();
+    if (egl_display_ == EGL_NO_DISPLAY) {
+        return;
+    }
+
+    const char *egl_exts = eglQueryString(egl_display_, EGL_EXTENSIONS);
+    if (egl_exts == nullptr ||
+        std::strstr(egl_exts, "EGL_EXT_image_dma_buf_import") == nullptr) {
+        return;
+    }
+    has_dmabuf_modifiers_ =
+        (std::strstr(egl_exts, "EGL_EXT_image_dma_buf_import_modifiers") != nullptr);
+
+    /* OpenGL 3.3 Core: enumerate GL extensions via glGetStringi */
+    bool has_gl_egl_image = false;
+    GLint num_exts = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &num_exts);
+    for (GLint i = 0; i < num_exts; ++i) {
+        const auto *ext = reinterpret_cast<const char *>(gl_.GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+        if (ext != nullptr &&
+            (std::strcmp(ext, "GL_OES_EGL_image") == 0 ||
+             std::strcmp(ext, "GL_EXT_EGL_image_storage") == 0)) {
+            has_gl_egl_image = true;
+            break;
+        }
+    }
+    if (!has_gl_egl_image) {
+        return;
+    }
+
+    egl_create_image_ = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        reinterpret_cast<uintptr_t>(eglGetProcAddress("eglCreateImageKHR")));
+    egl_destroy_image_ = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        reinterpret_cast<uintptr_t>(eglGetProcAddress("eglDestroyImageKHR")));
+    gl_egl_image_target_tex_ = reinterpret_cast<PfnGlEglImageTargetTexture2D>(
+        reinterpret_cast<uintptr_t>(eglGetProcAddress("glEGLImageTargetTexture2DOES")));
+    if (gl_egl_image_target_tex_ == nullptr) {
+        gl_egl_image_target_tex_ = reinterpret_cast<PfnGlEglImageTargetTexture2D>(
+            reinterpret_cast<uintptr_t>(SDL_GL_GetProcAddress("glEGLImageTargetTexture2DOES")));
+    }
+
+    if (egl_create_image_ != nullptr &&
+        egl_destroy_image_ != nullptr &&
+        gl_egl_image_target_tex_ != nullptr) {
+        dmabuf_supported_ = true;
+    }
+#endif
+}
+
 void Renderer::shutdown() noexcept {
     if (gl_ctx_ != nullptr) {
+        release_all_dmabuf();
         if (frame_fence_ != nullptr && gl_.DeleteSync) {
             gl_.DeleteSync(frame_fence_);
             frame_fence_ = nullptr;
@@ -242,6 +342,8 @@ void Renderer::shutdown() noexcept {
         if (tex_bgra_ != 0) glDeleteTextures(1, &tex_bgra_);
         if (tex_y_ != 0) glDeleteTextures(1, &tex_y_);
         if (tex_uv_ != 0) glDeleteTextures(1, &tex_uv_);
+        if (tex_dmabuf_y_ != 0) glDeleteTextures(1, &tex_dmabuf_y_);
+        if (tex_dmabuf_uv_ != 0) glDeleteTextures(1, &tex_dmabuf_uv_);
         if (tex_cur_color_ != 0) glDeleteTextures(1, &tex_cur_color_);
         if (tex_cur_xor_ != 0) glDeleteTextures(1, &tex_cur_xor_);
         if (tex_idle_text_ != 0) glDeleteTextures(1, &tex_idle_text_);
@@ -255,7 +357,17 @@ void Renderer::shutdown() noexcept {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
     }
-    tex_bgra_ = tex_y_ = tex_uv_ = tex_cur_color_ = tex_cur_xor_ = tex_idle_text_ = 0;
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    egl_display_             = EGL_NO_DISPLAY;
+    egl_create_image_        = nullptr;
+    egl_destroy_image_       = nullptr;
+    gl_egl_image_target_tex_ = nullptr;
+#endif
+    dmabuf_supported_     = false;
+    has_dmabuf_modifiers_ = false;
+    logged_dmabuf_active_ = false;
+    tex_bgra_ = tex_y_ = tex_uv_ = tex_dmabuf_y_ = tex_dmabuf_uv_ = 0;
+    tex_cur_color_ = tex_cur_xor_ = tex_idle_text_ = 0;
     pbos_[0] = pbos_[1] = 0;
     pbo_capacity_ = 0;
     program_ = vao_ = 0;
@@ -263,37 +375,64 @@ void Renderer::shutdown() noexcept {
 }
 
 bool Renderer::initialize(const RendererConfig &cfg) {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "[bmv-host] SDL_Init failed: %s\n", SDL_GetError());
-        return false;
+    auto create_window_and_ctx = [&](bool try_egl) -> bool {
+#ifdef BMV_HAVE_VAAPI_DMABUF
+        SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, try_egl ? "1" : "0");
+#else
+        (void)try_egl;
+#endif
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            return false;
+        }
+
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+        SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (cfg.fullscreen && !cfg.borderless) {
+            flags |= SDL_WINDOW_FULLSCREEN;
+        }
+
+        window_ = SDL_CreateWindow(cfg.title.c_str(), cfg.initial_width, cfg.initial_height, flags);
+        if (window_ == nullptr) {
+            SDL_Quit();
+            return false;
+        }
+        gl_ctx_ = SDL_GL_CreateContext(window_);
+        if (gl_ctx_ == nullptr) {
+            SDL_DestroyWindow(window_);
+            window_ = nullptr;
+            SDL_Quit();
+            return false;
+        }
+        return true;
+    };
+
+    bool want_egl = false;
+#ifdef BMV_HAVE_VAAPI_DMABUF
+    want_egl = cfg.enable_dmabuf;
+#endif
+
+    if (!create_window_and_ctx(want_egl)) {
+        if (want_egl) {
+            std::fprintf(stderr,
+                         "[bmv-host] EGL context unavailable (%s); falling back to default GL context\n",
+                         SDL_GetError());
+            if (!create_window_and_ctx(false)) {
+                std::fprintf(stderr, "[bmv-host] SDL GL initialization failed: %s\n", SDL_GetError());
+                return false;
+            }
+        } else {
+            std::fprintf(stderr, "[bmv-host] SDL GL initialization failed: %s\n", SDL_GetError());
+            return false;
+        }
     }
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-
-    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (cfg.fullscreen && !cfg.borderless) {
-        flags |= SDL_WINDOW_FULLSCREEN;
-    }
-
-    window_ = SDL_CreateWindow(cfg.title.c_str(), cfg.initial_width, cfg.initial_height, flags);
-    if (window_ == nullptr) {
-        std::fprintf(stderr, "[bmv-host] SDL_CreateWindow failed: %s\n", SDL_GetError());
-        shutdown();
-        return false;
-    }
     fullscreen_ = cfg.fullscreen && !cfg.borderless;
     if (cfg.borderless) {
         apply_borderless_mode(true);
-    }
-
-    gl_ctx_ = SDL_GL_CreateContext(window_);
-    if (gl_ctx_ == nullptr) {
-        std::fprintf(stderr, "[bmv-host] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
-        shutdown();
-        return false;
     }
 
     SDL_GL_SetSwapInterval(cfg.vsync ? 1 : 0);
@@ -308,6 +447,8 @@ bool Renderer::initialize(const RendererConfig &cfg) {
     glGenTextures(1, &tex_bgra_);
     glGenTextures(1, &tex_y_);
     glGenTextures(1, &tex_uv_);
+    glGenTextures(1, &tex_dmabuf_y_);
+    glGenTextures(1, &tex_dmabuf_uv_);
     glGenTextures(1, &tex_cur_color_);
     glGenTextures(1, &tex_cur_xor_);
     glGenTextures(1, &tex_idle_text_);
@@ -322,16 +463,23 @@ bool Renderer::initialize(const RendererConfig &cfg) {
     setup_tex(tex_bgra_, GL_LINEAR);
     setup_tex(tex_y_, GL_LINEAR);
     setup_tex(tex_uv_, GL_LINEAR);
+    setup_tex(tex_dmabuf_y_, GL_LINEAR);
+    setup_tex(tex_dmabuf_uv_, GL_LINEAR);
     setup_tex(tex_cur_color_, GL_NEAREST);
     setup_tex(tex_cur_xor_, GL_NEAREST);
     setup_tex(tex_idle_text_, GL_NEAREST);
+
+    if (cfg.enable_dmabuf) {
+        init_dmabuf_interop();
+    }
 
     build_idle_text_texture();
     start_ticks_ns_ = SDL_GetTicksNS();
 
     const char *driver = SDL_GetCurrentVideoDriver();
-    std::printf("[bmv-host] Video driver: %s | GL: %s\n",
+    std::printf("[bmv-host] Video driver: %s%s | GL: %s\n",
                 driver ? driver : "unknown",
+                dmabuf_supported_ ? " (EGL + DMA-BUF zero-copy ready)" : "",
                 reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
     return true;
 }
@@ -373,6 +521,8 @@ bool Renderer::compile_shaders() {
 
     u_format_        = gl_.GetUniformLocation(program_, "u_format");
     u_limited_range_ = gl_.GetUniformLocation(program_, "u_limited_range");
+    u_uv_scale_      = gl_.GetUniformLocation(program_, "u_uv_scale");
+    u_uv_max_        = gl_.GetUniformLocation(program_, "u_uv_max");
     u_desktop_size_  = gl_.GetUniformLocation(program_, "u_desktop_size");
     u_cursor_en_     = gl_.GetUniformLocation(program_, "u_cursor_enabled");
     u_cursor_pos_    = gl_.GetUniformLocation(program_, "u_cursor_pos");
@@ -728,7 +878,14 @@ void Renderer::upload_frame(const FrameOutput &frame, bool limited_range) {
         return;
     }
 
+    if (using_dmabuf_) {
+        release_all_dmabuf();
+    }
     limited_range_ = limited_range;
+    uv_scale_x_    = 1.0f;
+    uv_scale_y_    = 1.0f;
+    uv_max_x_      = 1.0f;
+    uv_max_y_      = 1.0f;
     ensure_desktop_textures(d.width, d.height, fmt);
     ensure_pbos(d.payload_bytes);
 
@@ -779,6 +936,158 @@ void Renderer::upload_frame(const FrameOutput &frame, bool limited_range) {
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     has_frame_ = true;
+}
+
+bool Renderer::upload_dmabuf_frame(DmabufFrame &&frame) {
+#ifndef BMV_HAVE_VAAPI_DMABUF
+    frame.release();
+    return false;
+#else
+    if (!dmabuf_supported_ || !frame.valid() ||
+        egl_display_ == EGL_NO_DISPLAY ||
+        egl_create_image_ == nullptr ||
+        gl_egl_image_target_tex_ == nullptr) {
+        frame.release();
+        return false;
+    }
+
+    static constexpr EGLint kPlaneFd[4] = {
+        EGL_DMA_BUF_PLANE0_FD_EXT,
+        EGL_DMA_BUF_PLANE1_FD_EXT,
+        EGL_DMA_BUF_PLANE2_FD_EXT,
+        EGL_DMA_BUF_PLANE3_FD_EXT,
+    };
+    static constexpr EGLint kPlaneOffset[4] = {
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+    };
+    static constexpr EGLint kPlanePitch[4] = {
+        EGL_DMA_BUF_PLANE0_PITCH_EXT,
+        EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        EGL_DMA_BUF_PLANE2_PITCH_EXT,
+        EGL_DMA_BUF_PLANE3_PITCH_EXT,
+    };
+    static constexpr EGLint kPlaneModLo[4] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+    };
+    static constexpr EGLint kPlaneModHi[4] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+    };
+
+    auto create_layer_image = [&](const DmabufLayer &layer) -> EGLImageKHR {
+        EGLint attribs[56];
+        int n = 0;
+        attribs[n++] = EGL_WIDTH;
+        attribs[n++] = static_cast<EGLint>(layer.width);
+        attribs[n++] = EGL_HEIGHT;
+        attribs[n++] = static_cast<EGLint>(layer.height);
+        attribs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+        attribs[n++] = static_cast<EGLint>(layer.drm_format);
+
+        for (uint32_t p = 0; p < layer.num_planes && p < 4u; ++p) {
+            const auto &pl = layer.planes[p];
+            attribs[n++] = kPlaneFd[p];
+            attribs[n++] = static_cast<EGLint>(pl.fd);
+            attribs[n++] = kPlaneOffset[p];
+            attribs[n++] = static_cast<EGLint>(pl.offset);
+            attribs[n++] = kPlanePitch[p];
+            attribs[n++] = static_cast<EGLint>(pl.pitch);
+            if (has_dmabuf_modifiers_ && pl.has_mod) {
+                attribs[n++] = kPlaneModLo[p];
+                attribs[n++] = static_cast<EGLint>(pl.modifier & UINT64_C(0xffffffff));
+                attribs[n++] = kPlaneModHi[p];
+                attribs[n++] = static_cast<EGLint>((pl.modifier >> 32u) & UINT64_C(0xffffffff));
+            }
+        }
+        attribs[n++] = EGL_NONE;
+        return egl_create_image_(egl_display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+    };
+
+    EGLImageKHR img_y  = create_layer_image(frame.layers[0]);
+    EGLImageKHR img_uv = (img_y != EGL_NO_IMAGE_KHR) ? create_layer_image(frame.layers[1]) : EGL_NO_IMAGE_KHR;
+
+    /* EGLImage holds kernel DMA-BUF references once created; close POSIX FDs immediately */
+    frame.close_fds();
+
+    if (img_y == EGL_NO_IMAGE_KHR || img_uv == EGL_NO_IMAGE_KHR) {
+        const EGLint err = eglGetError();
+        if (img_y != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, img_y);
+        }
+        if (img_uv != EGL_NO_IMAGE_KHR) {
+            egl_destroy_image_(egl_display_, img_uv);
+        }
+        frame.release();
+        std::fprintf(stderr,
+                     "[bmv-host] DMA-BUF EGLImage import failed (eglErr=0x%x); falling back to PBO upload\n",
+                     static_cast<unsigned>(err));
+        dmabuf_supported_ = false;
+        return false;
+    }
+
+    /* Bind imported EGLImages directly to our dedicated zero-copy GL_TEXTURE_2D targets */
+    glBindTexture(GL_TEXTURE_2D, tex_dmabuf_y_);
+    gl_egl_image_target_tex_(GL_TEXTURE_2D, static_cast<void *>(img_y));
+    glBindTexture(GL_TEXTURE_2D, tex_dmabuf_uv_);
+    gl_egl_image_target_tex_(GL_TEXTURE_2D, static_cast<void *>(img_uv));
+
+    /*
+     * Keep previous EGLImages + AVFrame alive until the in-flight GL frame finishes
+     * (released in render() right after frame_fence_ completes, or right here if two
+     * uploads occurred before a render).
+     */
+    if (prev_dmabuf_img_y_ != EGL_NO_IMAGE_KHR || prev_dmabuf_img_uv_ != EGL_NO_IMAGE_KHR) {
+        if (frame_fence_ != nullptr && gl_.ClientWaitSync && gl_.DeleteSync) {
+            gl_.ClientWaitSync(frame_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_C(50000000));
+            gl_.DeleteSync(frame_fence_);
+            frame_fence_ = nullptr;
+        }
+        release_prev_dmabuf();
+    }
+
+    prev_dmabuf_img_y_   = dmabuf_img_y_;
+    prev_dmabuf_img_uv_  = dmabuf_img_uv_;
+    prev_dmabuf_frame_   = std::move(active_dmabuf_frame_);
+
+    dmabuf_img_y_        = img_y;
+    dmabuf_img_uv_       = img_uv;
+    active_dmabuf_frame_ = std::move(frame);
+
+    const uint32_t disp_w = active_dmabuf_frame_.display_width;
+    const uint32_t disp_h = active_dmabuf_frame_.display_height;
+    const uint32_t surf_w = std::max(active_dmabuf_frame_.surface_width, disp_w);
+    const uint32_t surf_h = std::max(active_dmabuf_frame_.surface_height, disp_h);
+
+    tex_w_         = disp_w;
+    tex_h_         = disp_h;
+    active_fmt_    = BMV_FMT_RAW_NV12;
+    limited_range_ = active_dmabuf_frame_.limited_range;
+    using_dmabuf_  = true;
+    uv_scale_x_    = static_cast<float>(disp_w) / static_cast<float>(surf_w);
+    uv_scale_y_    = static_cast<float>(disp_h) / static_cast<float>(surf_h);
+    uv_max_x_      = (surf_w > disp_w)
+        ? ((static_cast<float>(disp_w) - 0.5f) / static_cast<float>(surf_w))
+        : 1.0f;
+    uv_max_y_      = (surf_h > disp_h)
+        ? ((static_cast<float>(disp_h) - 0.5f) / static_cast<float>(surf_h))
+        : 1.0f;
+    has_frame_     = true;
+
+    if (!logged_dmabuf_active_) {
+        std::printf("[bmv-host] Zero-copy VA-API -> EGLImage DMA-BUF active (%ux%u, surface %ux%u)\n",
+                    disp_w, disp_h, surf_w, surf_h);
+        logged_dmabuf_active_ = true;
+    }
+    return true;
+#endif
 }
 
 void Renderer::decode_and_upload_cursor(const CursorOutput &cursor) {
@@ -893,6 +1202,7 @@ void Renderer::update_cursor(const CursorOutput &cursor) {
 }
 
 void Renderer::clear_display() {
+    release_all_dmabuf();
     has_frame_   = false;
     cur_visible_ = false;
     has_cursor_  = false;
@@ -924,6 +1234,8 @@ void Renderer::render() {
         gl_.UseProgram(program_);
         gl_.Uniform1i(u_format_, static_cast<GLint>(active_fmt_));
         gl_.Uniform1i(u_limited_range_, limited_range_ ? 1 : 0);
+        gl_.Uniform2f(u_uv_scale_, uv_scale_x_, uv_scale_y_);
+        gl_.Uniform2f(u_uv_max_, uv_max_x_, uv_max_y_);
         gl_.Uniform2f(u_desktop_size_, static_cast<float>(tex_w_), static_cast<float>(tex_h_));
         gl_.Uniform1i(u_cursor_en_, (cur_visible_ && has_cursor_) ? 1 : 0);
         gl_.Uniform2f(u_cursor_pos_, static_cast<float>(cur_x_), static_cast<float>(cur_y_));
@@ -932,9 +1244,9 @@ void Renderer::render() {
         gl_.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex_bgra_);
         gl_.ActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        glBindTexture(GL_TEXTURE_2D, using_dmabuf_ ? tex_dmabuf_y_ : tex_y_);
         gl_.ActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, tex_uv_);
+        glBindTexture(GL_TEXTURE_2D, using_dmabuf_ ? tex_dmabuf_uv_ : tex_uv_);
         gl_.ActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, tex_cur_color_);
         gl_.ActiveTexture(GL_TEXTURE4);
@@ -972,6 +1284,8 @@ void Renderer::render() {
         gl_.DeleteSync(frame_fence_);
         frame_fence_ = nullptr;
     }
+    /* Previous swap is now complete on the GPU; safe to release retired DMA-BUF images & AVFrame */
+    release_prev_dmabuf();
 
     SDL_GL_SwapWindow(window_);
 

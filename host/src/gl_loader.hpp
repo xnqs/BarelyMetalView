@@ -39,6 +39,7 @@ struct GlFuncs {
     PFNGLFENCESYNCPROC               FenceSync               = nullptr;
     PFNGLCLIENTWAITSYNCPROC          ClientWaitSync          = nullptr;
     PFNGLDELETESYNCPROC              DeleteSync              = nullptr;
+    PFNGLGETSTRINGIPROC              GetStringi              = nullptr;
 
     template <typename Fn>
     static bool load_one(Fn &dst, const char *name) {
@@ -80,7 +81,8 @@ struct GlFuncs {
                load_one(DeleteBuffers, "glDeleteBuffers") &&
                load_one(FenceSync, "glFenceSync") &&
                load_one(ClientWaitSync, "glClientWaitSync") &&
-               load_one(DeleteSync, "glDeleteSync");
+               load_one(DeleteSync, "glDeleteSync") &&
+               load_one(GetStringi, "glGetStringi");
     }
 };
 
