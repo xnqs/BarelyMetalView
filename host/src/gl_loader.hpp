@@ -24,6 +24,7 @@ struct GlFuncs {
     PFNGLDELETEPROGRAMPROC           DeleteProgram           = nullptr;
     PFNGLGETUNIFORMLOCATIONPROC      GetUniformLocation      = nullptr;
     PFNGLUNIFORM1IPROC               Uniform1i               = nullptr;
+    PFNGLUNIFORM1FPROC               Uniform1f               = nullptr;
     PFNGLUNIFORM2FPROC               Uniform2f               = nullptr;
     PFNGLGENVERTEXARRAYSPROC         GenVertexArrays         = nullptr;
     PFNGLBINDVERTEXARRAYPROC         BindVertexArray         = nullptr;
@@ -65,6 +66,7 @@ struct GlFuncs {
                load_one(DeleteProgram, "glDeleteProgram") &&
                load_one(GetUniformLocation, "glGetUniformLocation") &&
                load_one(Uniform1i, "glUniform1i") &&
+               load_one(Uniform1f, "glUniform1f") &&
                load_one(Uniform2f, "glUniform2f") &&
                load_one(GenVertexArrays, "glGenVertexArrays") &&
                load_one(BindVertexArray, "glBindVertexArray") &&

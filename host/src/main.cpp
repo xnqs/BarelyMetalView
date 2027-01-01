@@ -113,26 +113,35 @@ int main(int argc, char **argv) {
     bool    needs_redraw   = false;
     bool    pending_cursor = false;
     int64_t last_swap_ns   = 0;
+    int64_t last_scan_ns   = 0;
 
     while (renderer.pump_events(needs_redraw)) {
         if (!scanner.has_session()) {
-            if (!scanner.scan_session()) {
-                if (!waiting_logged) {
-                    std::puts("[bmv-host] Waiting for bmv-guest session in guest RAM...");
-                    renderer.set_title("BarelyMetalView — Waiting for guest...");
-                    renderer.clear_display();
-                    renderer.render();
-                    waiting_logged = true;
+            const int64_t now = monotonic_ns();
+            if (last_scan_ns == 0 || (now - last_scan_ns) >= INT64_C(350000000)) {
+                last_scan_ns = now;
+                if (scanner.scan_session()) {
+                    waiting_logged = false;
+                    pending_cursor = false;
+                    reader.reset();
+                    renderer.set_title("BarelyMetalView — " +
+                                       std::to_string(scanner.width()) + "x" +
+                                       std::to_string(scanner.height()));
+                    continue;
                 }
-                usleep(350000); /* 350 ms scan cadence while waiting for guest */
-                continue;
             }
-            waiting_logged = false;
-            pending_cursor = false;
-            reader.reset();
-            renderer.set_title("BarelyMetalView — " +
-                               std::to_string(scanner.width()) + "x" +
-                               std::to_string(scanner.height()));
+
+            if (!waiting_logged) {
+                std::puts("[bmv-host] Waiting for bmv-guest session in guest RAM...");
+                renderer.set_title("BarelyMetalView — Waiting for guest...");
+                renderer.clear_display();
+                waiting_logged = true;
+            }
+
+            /* Animate idle starfield smoothly at ~60 FPS while scanning RAM every 350 ms */
+            renderer.render();
+            usleep(16000);
+            continue;
         }
 
         const auto status = reader.poll(scanner, frame_out, cursor_out);

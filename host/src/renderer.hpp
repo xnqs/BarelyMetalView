@@ -54,6 +54,7 @@ private:
     bool compile_shaders();
     void ensure_desktop_textures(uint32_t w, uint32_t h, bmv_format_t fmt);
     void ensure_pbos(size_t bytes);
+    void build_idle_text_texture();
     void decode_and_upload_cursor(const CursorOutput &cursor);
     void apply_borderless_mode(bool enable);
 
@@ -96,12 +97,24 @@ private:
     std::vector<uint8_t> cur_rgba_buf_;
     std::vector<uint8_t> cur_xor_buf_;
 
+    /* Idle HUD text texture ("Waiting for guest...") */
+    GLuint   tex_idle_text_     = 0;
+    uint32_t idle_text_w_       = 0;
+    uint32_t idle_text_h_       = 0;
+    uint32_t idle_text_dots_x_[4] = {0, 0, 0, 0};
+
     /* Uniform locations */
-    GLint u_format_       = -1;
-    GLint u_desktop_size_ = -1;
-    GLint u_cursor_en_    = -1;
-    GLint u_cursor_pos_   = -1;
-    GLint u_cursor_size_  = -1;
+    GLint u_format_         = -1;
+    GLint u_desktop_size_   = -1;
+    GLint u_cursor_en_      = -1;
+    GLint u_cursor_pos_     = -1;
+    GLint u_cursor_size_    = -1;
+    GLint u_time_           = -1;
+    GLint u_viewport_size_  = -1;
+    GLint u_text_size_      = -1;
+    GLint u_text_clip_px_   = -1;
+
+    uint64_t start_ticks_ns_ = 0;
 };
 
 } /* namespace bmv::host */

@@ -22,7 +22,8 @@ void main() {
 )GLSL";
 
 /*
- * Single-pass desktop + hardware cursor compositor:
+ * Single-pass desktop + hardware cursor compositor + idle atmospheric starfield:
+ *  - u_format == 0: Deep midnight-blue atmospheric background with slowly dispersing tiny white stars
  *  - u_format == 1: BGRA texture (GL_BGRA uploaded into GL_RGBA8 -> .rgb is true RGB)
  *  - u_format == 2: Full-range BT.709 NV12 (exact inverse of guest HLSL compute shader)
  *  - Hardware cursor: alpha blend + exact bitwise XOR for Windows MONOCHROME / MASKED_COLOR cursors
@@ -37,14 +38,138 @@ uniform sampler2D u_tex_y;
 uniform sampler2D u_tex_uv;
 uniform sampler2D u_tex_cur_color;
 uniform sampler2D u_tex_cur_xor;
+uniform sampler2D u_tex_idle_text;
 
-uniform int  u_format;
-uniform vec2 u_desktop_size;
-uniform int  u_cursor_enabled;
-uniform vec2 u_cursor_pos;
-uniform vec2 u_cursor_size;
+uniform int   u_format;
+uniform vec2  u_desktop_size;
+uniform int   u_cursor_enabled;
+uniform vec2  u_cursor_pos;
+uniform vec2  u_cursor_size;
+uniform float u_time;
+uniform vec2  u_viewport_size;
+uniform vec2  u_text_size;
+uniform float u_text_clip_px;
+
+vec3 hash32(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 star_layer(vec2 p, float scale, float speed, float sharpness, float brightness, float seed) {
+    vec2 uv = p * scale;
+    vec2 base_cell = floor(uv);
+    vec3 acc = vec3(0.0);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 cell = base_cell + vec2(float(dx), float(dy));
+            vec3 h = hash32(cell + seed);
+
+            /* Keep starfield sparse and clean */
+            if (h.z < 0.58) {
+                continue;
+            }
+
+            float cycle = floor(u_time * speed + h.x * 13.7);
+            float life  = fract(u_time * speed + h.x * 13.7);
+
+            /* Smooth fade-in and fade-out as each star slowly disperses */
+            float fade = sin(3.14159265 * life);
+            fade = fade * fade;
+
+            /* Fresh random origin & dispersion direction per lifecycle */
+            vec3 ch   = hash32(cell + seed + cycle * 7.13);
+            float ang = hash12(cell + seed + cycle * 19.31 + 4.7) * 6.2831853;
+            vec2 dir  = vec2(cos(ang), sin(ang));
+
+            vec2 origin   = cell + 0.5 + (ch.xy - 0.5) * 0.40;
+            vec2 star_pos = origin + dir * (life - 0.5) * 0.62;
+
+            float d    = length(uv - star_pos);
+            float core = exp(-d * d * sharpness);
+            float halo = exp(-d * d * (sharpness * 0.08)) * 0.11;
+
+            float twinkle = 0.84 + 0.16 * sin(u_time * (1.4 + 2.4 * ch.z) + h.y * 25.0);
+            vec3 tint = mix(vec3(0.88, 0.94, 1.00), vec3(1.00, 0.99, 0.96), ch.z);
+
+            acc += tint * (core + halo) * fade * twinkle * brightness;
+        }
+    }
+    return acc;
+}
+
+vec3 render_idle_starfield() {
+    float min_dim = max(min(u_viewport_size.x, u_viewport_size.y), 1.0);
+    vec2 p = (gl_FragCoord.xy - 0.5 * u_viewport_size) / min_dim;
+
+    /* Very, very dark midnight-blue atmospheric backdrop with subtle depth */
+    float r = length(p);
+    vec3 bg_center = vec3(0.011, 0.020, 0.050);
+    vec3 bg_edge   = vec3(0.003, 0.006, 0.018);
+    vec3 col = mix(bg_center, bg_edge, smoothstep(0.0, 1.05, r));
+
+    /* Whisper-subtle atmospheric haze drift */
+    float haze = 0.5 + 0.5 * sin(p.x * 2.1 + u_time * 0.05) * cos(p.y * 1.9 - u_time * 0.04);
+    col += vec3(0.002, 0.005, 0.013) * haze * exp(-r * r * 1.4);
+
+    /* Three depth layers of finer, slightly faster dispersing atmospheric white stars */
+    col += star_layer(p, 18.0, 0.062, 6800.0, 0.36, 11.3);
+    col += star_layer(p, 11.5, 0.088, 4800.0, 0.65, 47.9);
+    col += star_layer(p,  7.5, 0.115, 3400.0, 0.92, 93.1);
+
+    /* Bottom-left subtle status HUD: pulsing dot + "Waiting for guest..." */
+    vec2 frag = gl_FragCoord.xy;
+    float scale_px = 2.0;
+    vec2 text_origin = vec2(46.0, 26.0);
+    vec2 text_box    = u_text_size * scale_px;
+
+    /* Soft pulsing status dot to the left of the text */
+    vec2 dot_center = vec2(30.0, text_origin.y + text_box.y * 0.55);
+    float dot_d     = length(frag - dot_center);
+    float dot_pulse = 0.55 + 0.45 * sin(u_time * 2.4);
+    float dot_core  = smoothstep(3.4, 2.0, dot_d);
+    float dot_glow  = exp(-dot_d * dot_d * 0.045) * 0.35 * dot_pulse;
+    vec3 hud_tint   = vec3(0.84, 0.90, 1.00);
+    col = mix(col, hud_tint, clamp(dot_core * (0.65 + 0.30 * dot_pulse), 0.0, 1.0));
+    col += hud_tint * dot_glow;
+
+    /* Crisp 2x pixel-snapped bitmap text with subtle drop shadow */
+    vec2 rel_px = frag - text_origin;
+    if (rel_px.x >= -2.0 && rel_px.x < (u_text_clip_px * scale_px + 2.0) &&
+        rel_px.y >= -2.0 && rel_px.y < (text_box.y + 2.0)) {
+        /* Shadow offset (+1px right, -1px down in OpenGL bottom-left coords) */
+        vec2 sh_uv = vec2((rel_px.x - 1.5) / text_box.x,
+                          1.0 - (rel_px.y + 1.5) / text_box.y);
+        if (sh_uv.x >= 0.0 && sh_uv.x < (u_text_clip_px / u_text_size.x) &&
+            sh_uv.y >= 0.0 && sh_uv.y < 1.0) {
+            float sh = texture(u_tex_idle_text, sh_uv).r;
+            col = mix(col, vec3(0.0, 0.0, 0.01), sh * 0.55);
+        }
+
+        vec2 tx_uv = vec2(rel_px.x / text_box.x, 1.0 - rel_px.y / text_box.y);
+        if (tx_uv.x >= 0.0 && tx_uv.x < (u_text_clip_px / u_text_size.x) &&
+            tx_uv.y >= 0.0 && tx_uv.y < 1.0) {
+            float glyph = texture(u_tex_idle_text, tx_uv).r;
+            col = mix(col, hud_tint, glyph * 0.78);
+        }
+    }
+
+    return clamp(col, 0.0, 1.0);
+}
 
 void main() {
+    if (u_format == 0) {
+        frag_color = vec4(render_idle_starfield(), 1.0);
+        return;
+    }
+
     vec3 rgb = vec3(0.0);
     if (u_format == 1) {
         rgb = texture(u_tex_bgra, v_uv).rgb;
@@ -110,6 +235,7 @@ void Renderer::shutdown() noexcept {
         if (tex_uv_ != 0) glDeleteTextures(1, &tex_uv_);
         if (tex_cur_color_ != 0) glDeleteTextures(1, &tex_cur_color_);
         if (tex_cur_xor_ != 0) glDeleteTextures(1, &tex_cur_xor_);
+        if (tex_idle_text_ != 0) glDeleteTextures(1, &tex_idle_text_);
         if (pbos_[0] != 0 && gl_.DeleteBuffers) gl_.DeleteBuffers(2, pbos_);
         if (program_ != 0 && gl_.DeleteProgram) gl_.DeleteProgram(program_);
         if (vao_ != 0 && gl_.DeleteVertexArrays) gl_.DeleteVertexArrays(1, &vao_);
@@ -120,7 +246,7 @@ void Renderer::shutdown() noexcept {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
     }
-    tex_bgra_ = tex_y_ = tex_uv_ = tex_cur_color_ = tex_cur_xor_ = 0;
+    tex_bgra_ = tex_y_ = tex_uv_ = tex_cur_color_ = tex_cur_xor_ = tex_idle_text_ = 0;
     pbos_[0] = pbos_[1] = 0;
     pbo_capacity_ = 0;
     program_ = vao_ = 0;
@@ -175,6 +301,7 @@ bool Renderer::initialize(const RendererConfig &cfg) {
     glGenTextures(1, &tex_uv_);
     glGenTextures(1, &tex_cur_color_);
     glGenTextures(1, &tex_cur_xor_);
+    glGenTextures(1, &tex_idle_text_);
 
     auto setup_tex = [](GLuint tex, GLint filter) {
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -188,6 +315,10 @@ bool Renderer::initialize(const RendererConfig &cfg) {
     setup_tex(tex_uv_, GL_LINEAR);
     setup_tex(tex_cur_color_, GL_NEAREST);
     setup_tex(tex_cur_xor_, GL_NEAREST);
+    setup_tex(tex_idle_text_, GL_NEAREST);
+
+    build_idle_text_texture();
+    start_ticks_ns_ = SDL_GetTicksNS();
 
     const char *driver = SDL_GetCurrentVideoDriver();
     std::printf("[bmv-host] Video driver: %s | GL: %s\n",
@@ -229,13 +360,242 @@ bool Renderer::compile_shaders() {
     gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_uv"), 2);
     gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_cur_color"), 3);
     gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_cur_xor"), 4);
+    gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_idle_text"), 5);
 
-    u_format_       = gl_.GetUniformLocation(program_, "u_format");
-    u_desktop_size_ = gl_.GetUniformLocation(program_, "u_desktop_size");
-    u_cursor_en_    = gl_.GetUniformLocation(program_, "u_cursor_enabled");
-    u_cursor_pos_   = gl_.GetUniformLocation(program_, "u_cursor_pos");
-    u_cursor_size_  = gl_.GetUniformLocation(program_, "u_cursor_size");
+    u_format_        = gl_.GetUniformLocation(program_, "u_format");
+    u_desktop_size_  = gl_.GetUniformLocation(program_, "u_desktop_size");
+    u_cursor_en_     = gl_.GetUniformLocation(program_, "u_cursor_enabled");
+    u_cursor_pos_    = gl_.GetUniformLocation(program_, "u_cursor_pos");
+    u_cursor_size_   = gl_.GetUniformLocation(program_, "u_cursor_size");
+    u_time_          = gl_.GetUniformLocation(program_, "u_time");
+    u_viewport_size_ = gl_.GetUniformLocation(program_, "u_viewport_size");
+    u_text_size_     = gl_.GetUniformLocation(program_, "u_text_size");
+    u_text_clip_px_  = gl_.GetUniformLocation(program_, "u_text_clip_px");
     return true;
+}
+
+void Renderer::build_idle_text_texture() {
+    struct Glyph {
+        char        ch;
+        uint8_t     width;
+        const char *rows[10];
+    };
+
+    /* Minimal proportional 10px-tall sans-serif glyph table (zero external font deps) */
+    static constexpr Glyph kGlyphs[] = {
+        {'W', 7, {
+            "#.....#",
+            "#.....#",
+            "#.....#",
+            "#..#..#",
+            "#..#..#",
+            "#.#.#.#",
+            "##...##",
+            ".#...#.",
+            ".......",
+            "......."}},
+        {'a', 5, {
+            ".....",
+            ".....",
+            ".###.",
+            "....#",
+            ".####",
+            "#...#",
+            "#...#",
+            ".####",
+            ".....",
+            "....."}},
+        {'i', 1, {
+            "#",
+            ".",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            "#",
+            ".",
+            "."}},
+        {'t', 4, {
+            ".#..",
+            ".#..",
+            "####",
+            ".#..",
+            ".#..",
+            ".#..",
+            ".#..",
+            "..##",
+            "....",
+            "...."}},
+        {'n', 5, {
+            ".....",
+            ".....",
+            "#.##.",
+            "##..#",
+            "#...#",
+            "#...#",
+            "#...#",
+            "#...#",
+            ".....",
+            "....."}},
+        {'g', 5, {
+            ".....",
+            ".....",
+            ".####",
+            "#...#",
+            "#...#",
+            "#...#",
+            "#...#",
+            ".####",
+            "....#",
+            ".###."}},
+        {'f', 4, {
+            "..##",
+            ".#..",
+            "####",
+            ".#..",
+            ".#..",
+            ".#..",
+            ".#..",
+            ".#..",
+            "....",
+            "...."}},
+        {'o', 5, {
+            ".....",
+            ".....",
+            ".###.",
+            "#...#",
+            "#...#",
+            "#...#",
+            "#...#",
+            ".###.",
+            ".....",
+            "....."}},
+        {'r', 4, {
+            "....",
+            "....",
+            "#.##",
+            "##..",
+            "#...",
+            "#...",
+            "#...",
+            "#...",
+            "....",
+            "...."}},
+        {'u', 5, {
+            ".....",
+            ".....",
+            "#...#",
+            "#...#",
+            "#...#",
+            "#...#",
+            "#..##",
+            ".##.#",
+            ".....",
+            "....."}},
+        {'e', 5, {
+            ".....",
+            ".....",
+            ".###.",
+            "#...#",
+            "#####",
+            "#....",
+            "#...#",
+            ".###.",
+            ".....",
+            "....."}},
+        {'s', 5, {
+            ".....",
+            ".....",
+            ".####",
+            "#....",
+            ".###.",
+            "....#",
+            "#...#",
+            "####.",
+            ".....",
+            "....."}},
+        {'.', 1, {
+            ".",
+            ".",
+            ".",
+            ".",
+            ".",
+            ".",
+            ".",
+            "#",
+            ".",
+            "."}},
+        {' ', 4, {
+            "....",
+            "....",
+            "....",
+            "....",
+            "....",
+            "....",
+            "....",
+            "....",
+            "....",
+            "...."}}
+    };
+
+    auto find_glyph = [](char c) -> const Glyph * {
+        for (const auto &g : kGlyphs) {
+            if (g.ch == c) {
+                return &g;
+            }
+        }
+        return nullptr;
+    };
+
+    constexpr const char *kLabel = "Waiting for guest...";
+    constexpr uint32_t    kGap   = 2u;
+    constexpr uint32_t    kH     = 10u;
+
+    uint32_t total_w = 0;
+    uint32_t dot_idx = 0;
+    for (const char *p = kLabel; *p != '\0'; ++p) {
+        if (*p == '.' && dot_idx == 0u) {
+            idle_text_dots_x_[0] = total_w;
+        }
+        const Glyph *g = find_glyph(*p);
+        if (g != nullptr) {
+            total_w += g->width;
+            if (*p == '.' && dot_idx < 3u) {
+                idle_text_dots_x_[dot_idx + 1u] = total_w;
+                ++dot_idx;
+            }
+            if (*(p + 1) != '\0') {
+                total_w += kGap;
+            }
+        }
+    }
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(total_w) * kH, 0u);
+    uint32_t pen_x = 0;
+    for (const char *p = kLabel; *p != '\0'; ++p) {
+        const Glyph *g = find_glyph(*p);
+        if (g == nullptr) {
+            continue;
+        }
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < g->width; ++x) {
+                if (g->rows[y][x] == '#') {
+                    pixels[static_cast<size_t>(y) * total_w + pen_x + x] = 255u;
+                }
+            }
+        }
+        pen_x += g->width + kGap;
+    }
+
+    idle_text_w_ = total_w;
+    idle_text_h_ = kH;
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glBindTexture(GL_TEXTURE_2D, tex_idle_text_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8,
+                 static_cast<GLsizei>(idle_text_w_), static_cast<GLsizei>(idle_text_h_),
+                 0, GL_RED, GL_UNSIGNED_BYTE, pixels.data());
 }
 
 void Renderer::apply_borderless_mode(bool enable) {
@@ -533,7 +893,7 @@ void Renderer::render() {
     SDL_GetWindowSizeInPixels(window_, &win_w, &win_h);
 
     glViewport(0, 0, win_w, win_h);
-    glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
+    glClearColor(0.004f, 0.008f, 0.022f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     if (has_frame_ && tex_w_ > 0u && tex_h_ > 0u) {
@@ -567,6 +927,25 @@ void Renderer::render() {
         glBindTexture(GL_TEXTURE_2D, tex_cur_color_);
         gl_.ActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D, tex_cur_xor_);
+
+        gl_.BindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    } else {
+        /* Idle atmospheric dark-blue starfield + bottom-left "Waiting for guest..." HUD */
+        const double elapsed_d =
+            static_cast<double>(SDL_GetTicksNS() - start_ticks_ns_) * 1e-9;
+        const float elapsed_s = static_cast<float>(elapsed_d);
+        const uint32_t dot_step = static_cast<uint32_t>(elapsed_d / 0.55) % 4u;
+
+        gl_.UseProgram(program_);
+        gl_.Uniform1i(u_format_, 0);
+        gl_.Uniform1f(u_time_, elapsed_s);
+        gl_.Uniform2f(u_viewport_size_, static_cast<float>(win_w), static_cast<float>(win_h));
+        gl_.Uniform2f(u_text_size_, static_cast<float>(idle_text_w_), static_cast<float>(idle_text_h_));
+        gl_.Uniform1f(u_text_clip_px_, static_cast<float>(idle_text_dots_x_[dot_step]));
+
+        gl_.ActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, tex_idle_text_);
 
         gl_.BindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 3);

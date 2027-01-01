@@ -4,7 +4,7 @@ Stealth, zero-`ivshmem`, zero-socket, zero-kernel-driver display transport for t
 
 - **Protocol (`protocol/`):** Shared C11/C++20 ABI wire layout (`protocol.h` + `seqlock.hpp`) using a zero-static-string 192-bit `mix64` chunk invariant, automatic `2 MiB` (`MEM_LARGE_PAGES`) / `4 KiB` chunk support, quad-buffered frame seqlock, and odd/even `cursor_seq` seqlock.
 - **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via DXGI Desktop Duplication (supporting NVIDIA, AMD, and Intel GPUs in **Raw NV12** via D3D11 `cs_5_0` compute shader or **Raw BGRA**), plus an independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`) and a dedicated **1000 Hz `GetCursorPos()`** thread with `PerMonitorV2` DPI awareness.
-- **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, and single-pass hardware cursor XOR compositing).
+- **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, single-pass hardware cursor XOR compositing, and an atmospheric dark-blue idle starfield with a `"Waiting for guest..."` HUD while waiting for the VM).
 
 ---
 
