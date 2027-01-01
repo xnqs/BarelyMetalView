@@ -102,12 +102,24 @@ PollStatus FrameReader::poll(const RamScanner &scanner,
     /* 2. Frame ring buffer seqlock read */
     const uint32_t slot_count = scanner.slot_count();
     const uint32_t slot_bytes = scanner.slot_bytes();
-    const uint64_t s1         = bmv::atomic_load_acquire(&ctrl_ro->frame_seq);
-    if (s1 != last_frame_seq_ && s1 > 0u) {
-        const uint32_t slot_idx = static_cast<uint32_t>(s1 % slot_count);
+    const bool is_encoded     = (bmv_format_is_encoded(static_cast<uint32_t>(scanner.format())) != 0);
+    const uint64_t latest_seq = bmv::atomic_load_acquire(&ctrl_ro->frame_seq);
+    if (latest_seq > last_frame_seq_ && latest_seq > 0u) {
+        /*
+         * For raw frames (BGRA/NV12), jump directly to latest_seq for minimum latency.
+         * For encoded video (H.264/HEVC), consume IN-ORDER (last_frame_seq_ + 1) whenever
+         * still buffered in the ring so we never skip a P-frame and stall waiting for IDR!
+         */
+        uint64_t target_seq = latest_seq;
+        if (is_encoded && last_frame_seq_ > 0u &&
+            (latest_seq - last_frame_seq_) < (slot_count - 1u)) {
+            target_seq = last_frame_seq_ + 1u;
+        }
+
+        const uint32_t slot_idx = static_cast<uint32_t>(target_seq % slot_count);
         const auto slot_snap    = bmv::snapshot_pod(&ctrl_ro->slots[slot_idx]);
 
-        if (slot_snap.seq == s1 && bmv::validate_slot_desc(slot_snap, slot_bytes)) {
+        if (slot_snap.seq == target_seq && bmv::validate_slot_desc(slot_snap, slot_bytes)) {
             const bool inline_c0 = (slot_snap.flags & BMV_SLOT_FLAG_INLINE_CHUNK0) != 0u;
             const uint64_t voff  = static_cast<uint64_t>(slot_idx) * slot_bytes;
 
@@ -125,10 +137,10 @@ PollStatus FrameReader::poll(const RamScanner &scanner,
 
             bmv::memory_fence_acquire();
             const uint64_t s2 = bmv::atomic_load_acquire(&ctrl_ro->frame_seq);
-            if (s2 >= s1 && (s2 - s1) < (slot_count - 1u)) {
+            if (s2 >= target_seq && (s2 - target_seq) < (slot_count - 1u)) {
                 frame_out.desc    = slot_snap;
                 frame_out.updated = true;
-                last_frame_seq_   = s1;
+                last_frame_seq_   = target_seq;
                 frames_received_ += 1u;
                 last_frame_ns_    = monotonic_ns();
                 last_activity_ns_ = last_frame_ns_;

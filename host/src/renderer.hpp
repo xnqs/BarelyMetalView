@@ -41,7 +41,7 @@ public:
     /* Returns false when user closes the window or presses Ctrl+Q. */
     bool pump_events(bool &needs_redraw);
 
-    void upload_frame(const FrameOutput &frame);
+    void upload_frame(const FrameOutput &frame, bool limited_range = false);
     void update_cursor(const CursorOutput &cursor);
     void clear_display();
     void render();
@@ -80,10 +80,11 @@ private:
     GLuint       tex_bgra_    = 0;
     GLuint       tex_y_       = 0;
     GLuint       tex_uv_      = 0;
-    uint32_t     tex_w_       = 0;
-    uint32_t     tex_h_       = 0;
-    bmv_format_t active_fmt_  = BMV_FMT_NONE;
-    bool         has_frame_   = false;
+    uint32_t     tex_w_           = 0;
+    uint32_t     tex_h_           = 0;
+    bmv_format_t active_fmt_      = BMV_FMT_NONE;
+    bool         limited_range_   = false;
+    bool         has_frame_       = false;
 
     /* Hardware cursor textures (decoded RGBA + XOR mask) */
     GLuint               tex_cur_color_ = 0;
@@ -105,6 +106,7 @@ private:
 
     /* Uniform locations */
     GLint u_format_         = -1;
+    GLint u_limited_range_  = -1;
     GLint u_desktop_size_   = -1;
     GLint u_cursor_en_      = -1;
     GLint u_cursor_pos_     = -1;

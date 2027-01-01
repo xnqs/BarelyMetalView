@@ -4,6 +4,7 @@ add_executable(bmv-guest
     src/main.cpp
     src/mem_ring.cpp
     src/nv12_convert.cpp
+    src/hw_encoder.cpp
     src/dxgi_capture.cpp
     src/service.cpp
     src/bmv_guest.rc
@@ -14,6 +15,10 @@ target_link_libraries(bmv-guest PRIVATE
     d3d11
     dxgi
     d3dcompiler
+    mfplat
+    mfuuid
+    strmiids
+    ole32
     bcrypt
     advapi32
     user32

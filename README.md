@@ -2,9 +2,9 @@
 
 Stealth, zero-`ivshmem`, zero-socket, zero-kernel-driver display transport for the [**BarelyMetal**](https://github.com/xnqs/BarelyMetal) KVM/QEMU stack (**live-verified `0/84` in VMAware** on Windows 11 VFIO).
 
-- **Protocol (`protocol/`):** Shared C11/C++20 ABI wire layout (`protocol.h` + `seqlock.hpp`) using a zero-static-string 192-bit `mix64` chunk invariant, automatic `2 MiB` (`MEM_LARGE_PAGES`) / `4 KiB` chunk support, quad-buffered frame seqlock, and odd/even `cursor_seq` seqlock.
-- **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via DXGI Desktop Duplication (supporting NVIDIA, AMD, and Intel GPUs in **Raw NV12** via D3D11 `cs_5_0` compute shader or **Raw BGRA**), plus an independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`) and a dedicated **1000 Hz `GetCursorPos()`** thread with `PerMonitorV2` DPI awareness.
-- **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, single-pass hardware cursor XOR compositing, and an atmospheric dark-blue idle starfield with a `"Waiting for guest..."` HUD while waiting for the VM).
+- **Protocol (`protocol/`):** Shared C11/C++20 ABI wire layout (`protocol.h` + `seqlock.hpp`) using a zero-static-string 192-bit `mix64` chunk invariant, automatic `2 MiB` (`MEM_LARGE_PAGES`) / `4 KiB` chunk support, single-page 2 MiB inline ring (`total_chunks == 1`) for encoded streams, quad-buffered frame seqlock, and odd/even `cursor_seq` seqlock.
+- **Guest (`guest/` → `bmv-guest.exe`):** Captures the Windows desktop via DXGI Desktop Duplication (supporting NVIDIA, AMD, and Intel GPUs in **Single-Page 2 MiB Hardware H.264/HEVC** via D3D11 VideoProcessor + Media Foundation HW MFT, or **Raw NV12 / BGRA**), with immediate `ReleaseFrame()` + paced capture (zero 3D game jitter), independent hardware cursor plane (`COLOR`, `MONOCHROME`, `MASKED_COLOR`), adaptive `GetCursorPos()` thread (250 Hz desktop / 60 Hz hidden in-game), `PerMonitorV2` DPI manifest, and early-boot `LocalSystem` service (capturing Logon, Lock, `Ctrl+Alt+Del`, and UAC).
+- **Host (`host/` → `bmv-host`):** Maps QEMU's shared guest RAM backing (`memfd` or `hugetlbfs`) strictly **`PROT_READ`**, discovers scattered chunks automatically (Pass 1: 2 MiB `< 1 ms`; Pass 2: 4 KiB `~40 ms`), decodes H.264/HEVC via **FFmpeg VA-API / NVDEC** (with low-latency CPU fallback) using in-order ring draining, auto-heals 4 KiB page migrations without black flashes, and renders on **Wayland & X11** via SDL3 + OpenGL 3.3 Core (double-buffered PBO async uploads, 1-frame-in-flight `GLsync` fence, single-pass hardware cursor XOR compositing, and an atmospheric dark-blue idle starfield with a `"Waiting for guest..."` HUD).
 
 ---
 
@@ -54,6 +54,9 @@ No `ivshmem`, SPICE, or 1 GiB static hugepages are required. Add shared `memfd` 
 #### Recommended: Install as an Early-Boot `LocalSystem` Service (Captures Logon, Lock, `Ctrl+Alt+Del`, and UAC)
 Copy `bmv-guest.exe` to a protected folder (e.g., `C:\Program Files\BarelyMetalView\bmv-guest.exe`) and run once from an **Administrator PowerShell**:
 ```powershell
+# Recommended (single 2 MiB page HW encode — NVIDIA NVENC / AMD AMF / Intel QSV):
+& "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format hevc --bitrate 25 --gop 30
+# Or raw uncompressed NV12:
 & "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format nv12
 ```
 - Starts automatically at early Windows boot (`SERVICE_AUTO_START`) as `LocalSystem` (`BMVDisplaySvc`) and spawns a `SYSTEM` capture worker inside the active console session (`WTSGetActiveConsoleSessionId()`).
@@ -67,17 +70,20 @@ Copy `bmv-guest.exe` to a protected folder (e.g., `C:\Program Files\BarelyMetalV
 #### Interactive Mode (Manual Testing)
 No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES` if available, falling back to fragmentation-proof 4 KiB pages):
 ```powershell
-.\bmv-guest.exe --format nv12
+.\bmv-guest.exe --format hevc
 # Options:
-#   --format nv12|bgra       Pixel format (default: nv12)
-#   --pages auto|2m|4k       Backing page size (default: auto)
-#   --adapter <idx>          DXGI adapter index (default: 0)
-#   --output <idx>           DXGI output index (default: 0)
-#   --slots <2..4>           Ring buffer slots (default: 4)
-#   --no-cursor              Disable separate hardware cursor plane
-#   --install-service        Install & start LocalSystem auto-start service
-#   --uninstall-service      Stop & remove the Windows service
-#   --service-name <name>    Custom service name (default: BMVDisplaySvc)
+#   --format nv12|bgra|h264|hevc  Pixel/codec format (default: nv12)
+#   --bitrate <mbps>              HW encode bitrate in Mbps for h264/hevc (default: 25)
+#   --gop <frames>                HW encode IDR keyframe interval (default: 30)
+#   --max-fps <hz>                Cap capture FPS (default: 0 = display refresh rate)
+#   --pages auto|2m|4k            Backing page size (default: auto)
+#   --adapter <idx>               DXGI adapter index (default: 0)
+#   --output <idx>                DXGI output index (default: 0)
+#   --slots <2..4>                Ring buffer slots (default: 4)
+#   --no-cursor                   Disable separate hardware cursor plane
+#   --install-service             Install & start LocalSystem auto-start service
+#   --uninstall-service           Stop & remove the Windows service
+#   --service-name <name>         Custom service name (default: BMVDisplaySvc)
 ```
 
 ### 3. Linux Host Viewer (`bmv-host`)
@@ -90,6 +96,7 @@ No special privileges are required (`--pages auto` tries 2 MiB `MEM_LARGE_PAGES`
 #   --fullscreen         Start in fullscreen (F11 / Alt+Enter toggles)
 #   --borderless         Desktop-sized borderless window (Shift+F11; avoids X11 flip-queue lag)
 #   --vsync              Enable GL swap interval 1 (default: 0)
+#   --sw-decode          Force low-latency CPU decode for H.264/HEVC (default: VA-API / NVDEC)
 #   --pin-core <cpu>     Pin host viewer thread to a housekeeping CPU core
 ```
 Hotkeys (when `evdev` is ungrabbed): **`F11`** or **`Alt+Enter`** toggles fullscreen; **`Shift+F11`** toggles a desktop-sized borderless window; **`Ctrl+Q`** quits.

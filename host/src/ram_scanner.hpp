@@ -44,6 +44,7 @@ public:
     uint32_t refresh_mhz() const noexcept { return refresh_mhz_; }
     uint32_t width() const noexcept { return width_; }
     uint32_t height() const noexcept { return height_; }
+    bmv_format_t format() const noexcept { return format_; }
     size_t map_size() const noexcept { return map_size_; }
 
     std::span<const uint8_t *const> chunks() const noexcept { return chunks_; }
@@ -62,9 +63,10 @@ private:
     uint64_t session_id_  = 0;
     uint32_t slot_count_  = 0;
     uint32_t slot_bytes_  = 0;
-    uint32_t refresh_mhz_ = 60000;
-    uint32_t width_       = 0;
-    uint32_t height_      = 0;
+    uint32_t     refresh_mhz_ = 60000;
+    uint32_t     width_       = 0;
+    uint32_t     height_      = 0;
+    bmv_format_t format_      = BMV_FMT_NONE;
 };
 
 } /* namespace bmv::host */

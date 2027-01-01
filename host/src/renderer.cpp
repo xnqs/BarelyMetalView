@@ -41,6 +41,7 @@ uniform sampler2D u_tex_cur_xor;
 uniform sampler2D u_tex_idle_text;
 
 uniform int   u_format;
+uniform int   u_limited_range;
 uniform vec2  u_desktop_size;
 uniform int   u_cursor_enabled;
 uniform vec2  u_cursor_pos;
@@ -175,7 +176,15 @@ void main() {
         rgb = texture(u_tex_bgra, v_uv).rgb;
     } else if (u_format == 2) {
         float y = texture(u_tex_y, v_uv).r;
-        vec2 uv = texture(u_tex_uv, v_uv).rg - vec2(0.5, 0.5);
+        vec2 uv = texture(u_tex_uv, v_uv).rg;
+        if (u_limited_range != 0) {
+            /* Studio BT.709 (16..235 Y, 16..240 UV) for hardware-decoded H.264/HEVC */
+            y  = (y - 0.0627451) * 1.16438356;
+            uv = (uv - vec2(0.50196078, 0.50196078)) * 1.13839286;
+        } else {
+            /* Full-range BT.709 (0..255) for Phase 1 Raw NV12 */
+            uv = uv - vec2(0.5, 0.5);
+        }
         rgb.r = y + 1.574800 * uv.y;
         rgb.g = y - 0.187324 * uv.x - 0.468124 * uv.y;
         rgb.b = y + 1.855600 * uv.x;
@@ -363,6 +372,7 @@ bool Renderer::compile_shaders() {
     gl_.Uniform1i(gl_.GetUniformLocation(program_, "u_tex_idle_text"), 5);
 
     u_format_        = gl_.GetUniformLocation(program_, "u_format");
+    u_limited_range_ = gl_.GetUniformLocation(program_, "u_limited_range");
     u_desktop_size_  = gl_.GetUniformLocation(program_, "u_desktop_size");
     u_cursor_en_     = gl_.GetUniformLocation(program_, "u_cursor_enabled");
     u_cursor_pos_    = gl_.GetUniformLocation(program_, "u_cursor_pos");
@@ -711,13 +721,14 @@ void Renderer::ensure_desktop_textures(uint32_t w, uint32_t h, bmv_format_t fmt)
     }
 }
 
-void Renderer::upload_frame(const FrameOutput &frame) {
+void Renderer::upload_frame(const FrameOutput &frame, bool limited_range) {
     const auto &d = frame.desc;
     const auto fmt = static_cast<bmv_format_t>(d.format);
     if (fmt != BMV_FMT_RAW_BGRA && fmt != BMV_FMT_RAW_NV12) {
         return;
     }
 
+    limited_range_ = limited_range;
     ensure_desktop_textures(d.width, d.height, fmt);
     ensure_pbos(d.payload_bytes);
 
@@ -912,6 +923,7 @@ void Renderer::render() {
 
         gl_.UseProgram(program_);
         gl_.Uniform1i(u_format_, static_cast<GLint>(active_fmt_));
+        gl_.Uniform1i(u_limited_range_, limited_range_ ? 1 : 0);
         gl_.Uniform2f(u_desktop_size_, static_cast<float>(tex_w_), static_cast<float>(tex_h_));
         gl_.Uniform1i(u_cursor_en_, (cur_visible_ && has_cursor_) ? 1 : 0);
         gl_.Uniform2f(u_cursor_pos_, static_cast<float>(cur_x_), static_cast<float>(cur_y_));

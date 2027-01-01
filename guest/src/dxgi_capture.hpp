@@ -1,6 +1,7 @@
 #pragma once
 
 #include "com_ptr.hpp"
+#include "hw_encoder.hpp"
 #include "mem_ring.hpp"
 #include "nv12_convert.hpp"
 
@@ -25,6 +26,9 @@ struct CaptureConfig {
     uint32_t     slot_count    = 4;
     bool         enable_cursor = true;
     PageMode     page_mode     = PageMode::Auto;
+    uint32_t     bitrate_mbps  = 25; /* Phase 2 H.264/HEVC target bitrate (Mbps) */
+    uint32_t     gop_frames    = 30; /* Phase 2 IDR keyframe interval in frames */
+    uint32_t     max_fps       = 0;  /* 0 = auto-pace to display refresh rate (prevents 300fps game GPU starvation) */
 };
 
 enum class CaptureStepResult {
@@ -62,10 +66,14 @@ private:
     uint32_t      width_         = 0;
     uint32_t      height_        = 0;
     uint32_t      refresh_mhz_   = 60000;
-    uint64_t      frame_seq_     = 0;
-    uint64_t      cursor_seq_    = 0; /* always even when stable; odd while writing */
-    uint64_t      shape_seq_     = 0;
-    uint32_t      idle_timeouts_ = 0;
+    uint64_t      frame_seq_        = 0;
+    uint64_t      cursor_seq_       = 0; /* always even when stable; odd while writing */
+    uint64_t      shape_seq_        = 0;
+    int64_t       qpc_freq_         = 1;
+    int64_t       last_capture_qpc_ = 0;
+    int64_t       min_frame_qpc_    = 0;
+    HANDLE        pace_timer_       = nullptr;
+    uint32_t      idle_timeouts_    = 0;
     bool          first_frame_   = true;
     bool          logged_denied_ = false;
     HDESK         held_desktop_  = nullptr;
@@ -85,8 +93,11 @@ private:
     ComPtr<ID3D11Device>           device_;
     ComPtr<ID3D11DeviceContext>    context_;
     ComPtr<IDXGIOutputDuplication> dupl_;
+    ComPtr<ID3D11Texture2D>        capture_copy_tex_;
 
-    FrameConverter converter_;
+    FrameConverter       converter_;
+    HwEncoder            encoder_;
+    bool                 use_encoder_ = false;
     std::vector<uint8_t> cursor_scratch_;
     std::vector<RECT>    dirty_scratch_;
 };

@@ -43,6 +43,7 @@ void RamScanner::clear_session() noexcept {
     refresh_mhz_ = 60000;
     width_       = 0;
     height_      = 0;
+    format_      = BMV_FMT_NONE;
 }
 
 bool RamScanner::map_fd_readonly(int fd, const std::string &label) {
@@ -264,6 +265,7 @@ bool RamScanner::scan_with_stride(size_t stride, bool want_4k) {
     refresh_mhz_ = best_ctrl.refresh_mhz != 0u ? best_ctrl.refresh_mhz : 60000u;
     width_       = best_ctrl.width;
     height_      = best_ctrl.height;
+    format_      = static_cast<bmv_format_t>(best_ctrl.format);
 
     std::printf("[bmv-host] Attached session 0x%016llx (%s pages): %ux%u @ %.2f Hz, fmt=%u, slots=%u, chunks=%zu\n",
                 static_cast<unsigned long long>(session_id_),

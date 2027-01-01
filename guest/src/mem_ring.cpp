@@ -73,13 +73,15 @@ uint64_t MemRing::random_u64_nonzero() {
     return val != 0 ? val : UINT64_C(0x1);
 }
 
-bool MemRing::init_2m(uint32_t slot_count, uint32_t slot_bytes) {
+bool MemRing::init_2m(uint32_t slot_count, uint32_t slot_bytes, bool allow_inline_chunk0) {
     const SIZE_T large_page_min = GetLargePageMinimum();
     if (large_page_min == 0u || (BMV_CHUNK_SIZE % large_page_min) != 0u) {
         return false;
     }
 
-    const uint32_t data_chunks  = bmv_calc_data_chunks_needed(slot_bytes, slot_count);
+    const uint64_t total_payload = static_cast<uint64_t>(slot_bytes) * slot_count;
+    const bool use_inline = allow_inline_chunk0 && (total_payload <= BMV_INLINE_RING_SIZE);
+    const uint32_t data_chunks = use_inline ? 0u : bmv_calc_data_chunks_needed(slot_bytes, slot_count);
     const uint32_t total_chunks = 1u + data_chunks;
     if (total_chunks > BMV_MAX_CHUNKS_2M) {
         return false;
@@ -107,7 +109,8 @@ bool MemRing::init_2m(uint32_t slot_count, uint32_t slot_bytes) {
         chunks_.push_back(static_cast<uint8_t *>(mem));
     }
 
-    is_4k_ = false;
+    is_4k_         = false;
+    inline_chunk0_ = use_inline;
     return true;
 }
 
@@ -144,6 +147,7 @@ bool MemRing::init_4k(uint32_t slot_count, uint32_t slot_bytes) {
     base_4k_       = static_cast<uint8_t *>(mem);
     base_4k_bytes_ = total_bytes;
     is_4k_         = true;
+    inline_chunk0_ = false;
 
     chunks_.reserve(total_chunks);
     for (uint32_t i = 0; i < total_chunks; ++i) {
@@ -169,17 +173,18 @@ bool MemRing::initialize(uint32_t width,
         return false;
     }
 
+    const bool allow_inline = (bmv_format_is_encoded(static_cast<uint32_t>(format)) != 0);
     bool ok = false;
     if (page_mode == PageMode::Large2M) {
         if (enable_large_page_privilege(true)) {
-            ok = init_2m(slot_count, slot_bytes);
+            ok = init_2m(slot_count, slot_bytes, allow_inline);
         }
     } else if (page_mode == PageMode::Standard4K) {
         ok = init_4k(slot_count, slot_bytes);
     } else {
         /* Auto: prefer 2 MiB large pages when contiguous RAM & privilege are available */
         if (enable_large_page_privilege(false)) {
-            ok = init_2m(slot_count, slot_bytes);
+            ok = init_2m(slot_count, slot_bytes, allow_inline);
         }
         if (!ok) {
             std::puts("[bmv-guest] Falling back to 4 KiB page mode (fragmentation-proof).");
@@ -276,8 +281,9 @@ void MemRing::shutdown() noexcept {
     }
 
     chunks_.clear();
-    is_4k_      = false;
-    session_id_ = 0;
+    is_4k_         = false;
+    inline_chunk0_ = false;
+    session_id_    = 0;
     width_      = 0;
     height_     = 0;
     format_     = BMV_FMT_NONE;

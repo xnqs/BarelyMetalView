@@ -1,11 +1,14 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(OPENGL REQUIRED IMPORTED_TARGET gl)
+pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
+pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
 
 add_executable(bmv-host
     src/main.cpp
     src/ram_scanner.cpp
     src/frame_reader.cpp
+    src/video_decoder.cpp
     src/renderer.cpp
 )
 
@@ -13,6 +16,8 @@ target_link_libraries(bmv-host PRIVATE
     bmv_protocol
     PkgConfig::SDL3
     PkgConfig::OPENGL
+    PkgConfig::AVCODEC
+    PkgConfig::AVUTIL
     pthread
 )
 

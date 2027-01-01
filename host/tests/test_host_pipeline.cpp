@@ -265,11 +265,87 @@ void test_end_to_end_4k_scattered_and_migration() {
     std::puts("[PASS] test_end_to_end_4k_scattered_and_migration");
 }
 
+void test_single_page_2m_inline_encoded_ring() {
+    char path[] = "/tmp/bmv_test_inline_XXXXXX";
+    const int fd = mkstemp(path);
+    BMV_CHECK(fd >= 0);
+
+    constexpr size_t kRamBytes = 16u * 1024u * 1024u; /* 8 x 2 MiB pages */
+    BMV_CHECK(ftruncate(fd, static_cast<off_t>(kRamBytes)) == 0);
+
+    uint8_t *ram_rw = static_cast<uint8_t *>(
+        mmap(nullptr, kRamBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    BMV_CHECK(ram_rw != MAP_FAILED);
+
+    /* Phase 2: ONE single 2 MiB page (total_chunks == 1) placed at page #5 */
+    uint8_t *chunk0 = ram_rw + 5u * BMV_CHUNK_SIZE;
+    std::vector<uint8_t *> guest_chunks = {chunk0};
+
+    const uint64_t sid = UINT64_C(0xABCDEF0123456789);
+    auto *ctrl         = bmv::control_block_rw(chunk0);
+    ctrl->width        = 1920u;
+    ctrl->height       = 1080u;
+    ctrl->refresh_mhz  = 120000u;
+    ctrl->format       = BMV_FMT_HEVC_ANNEXB;
+    ctrl->slot_count   = 4u;
+    ctrl->slot_bytes   = BMV_ENCODED_SLOT_BYTES;
+
+    bmv::memory_fence_release();
+    bmv_fill_chunk_header(reinterpret_cast<bmv_chunk_header_t *>(chunk0),
+                          sid, bmv_mix64(sid), 0u, 1u, BMV_ROLE_CONTROL);
+    bmv::memory_fence_release();
+
+    bmv::host::RamScanner scanner;
+    BMV_CHECK(scanner.open_file(path));
+    BMV_CHECK(scanner.scan_session());
+    BMV_CHECK(!scanner.is_4k());
+    BMV_CHECK(scanner.chunks().size() == 1u);
+    BMV_CHECK(scanner.session_id() == sid);
+
+    /* Publish an encoded IDR Annex-B frame into Chunk 0's inline ring */
+    std::vector<uint8_t> nal_payload(180000u);
+    for (size_t i = 0; i < nal_payload.size(); ++i) {
+        nal_payload[i] = static_cast<uint8_t>((i * 17u + 11u) & 0xFFu);
+    }
+    nal_payload[0] = 0x00; nal_payload[1] = 0x00; nal_payload[2] = 0x00; nal_payload[3] = 0x01;
+    BMV_CHECK(bmv::ring_write(guest_chunks, true, BMV_ENCODED_SLOT_BYTES * 1u,
+                              nal_payload.data(), nal_payload.size(), false));
+
+    bmv_slot_desc_t slot{};
+    slot.seq           = 1u;
+    slot.width         = 1920u;
+    slot.height        = 1080u;
+    slot.payload_bytes = static_cast<uint32_t>(nal_payload.size());
+    slot.format        = BMV_FMT_HEVC_ANNEXB;
+    slot.flags         = BMV_SLOT_FLAG_FULL_FRAME | BMV_SLOT_FLAG_KEYFRAME | BMV_SLOT_FLAG_INLINE_CHUNK0;
+    ctrl->slots[1]     = slot;
+    bmv::memory_fence_release();
+    bmv::atomic_store_release(&ctrl->frame_seq, 1u);
+
+    bmv::host::FrameReader  reader;
+    bmv::host::FrameOutput  frame_out{};
+    bmv::host::CursorOutput cur_out{};
+    BMV_CHECK(reader.poll(scanner, frame_out, cur_out) == bmv::host::PollStatus::Updated);
+    BMV_CHECK(frame_out.updated);
+    BMV_CHECK((frame_out.desc.flags & BMV_SLOT_FLAG_KEYFRAME) != 0u);
+    BMV_CHECK((frame_out.desc.flags & BMV_SLOT_FLAG_INLINE_CHUNK0) != 0u);
+    BMV_CHECK(frame_out.desc.payload_bytes == nal_payload.size());
+    BMV_CHECK(std::memcmp(frame_out.pixels.data(), nal_payload.data(), nal_payload.size()) == 0);
+
+    scanner.close();
+    munmap(ram_rw, kRamBytes);
+    ::close(fd);
+    unlink(path);
+
+    std::puts("[PASS] test_single_page_2m_inline_encoded_ring");
+}
+
 } /* namespace */
 
 int main() {
     test_end_to_end_memfile_scanner_and_reader();
     test_end_to_end_4k_scattered_and_migration();
+    test_single_page_2m_inline_encoded_ring();
     std::puts("All BarelyMetalView host pipeline tests passed.");
     return 0;
 }

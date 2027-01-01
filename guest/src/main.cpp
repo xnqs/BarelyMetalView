@@ -44,16 +44,19 @@ std::wstring utf8_to_wide(const char *s) {
 
 void print_usage() {
     std::puts("Usage: bmv-guest [options]");
-    std::puts("  --format nv12|bgra       Pixel format (default: nv12)");
-    std::puts("  --pages auto|2m|4k       Backing page size (default: auto = 2m with 4k fallback)");
-    std::puts("  --adapter <idx>          DXGI adapter index (default: 0)");
-    std::puts("  --output <idx>           DXGI output index (default: 0)");
-    std::puts("  --slots <2..4>           Ring buffer slots (default: 4)");
-    std::puts("  --no-cursor              Disable separate hardware cursor plane");
-    std::puts("  --install-service        Install & start LocalSystem auto-start service (Logon/UAC/Ctrl+Alt+Del)");
-    std::puts("  --uninstall-service      Stop & remove the Windows service");
-    std::puts("  --service-name <name>    Custom Windows service name (default: BMVDisplaySvc)");
-    std::puts("  --help                   Show this help");
+    std::puts("  --format nv12|bgra|h264|hevc  Pixel/codec format (default: nv12)");
+    std::puts("  --bitrate <mbps>              HW encode bitrate in Mbps for h264/hevc (default: 25)");
+    std::puts("  --gop <frames>                HW encode IDR keyframe interval (default: 30)");
+    std::puts("  --max-fps <hz>                Cap capture FPS (default: 0 = display refresh rate)");
+    std::puts("  --pages auto|2m|4k            Backing page size (default: auto = 2m with 4k fallback)");
+    std::puts("  --adapter <idx>               DXGI adapter index (default: 0)");
+    std::puts("  --output <idx>                DXGI output index (default: 0)");
+    std::puts("  --slots <2..4>                Ring buffer slots (default: 4)");
+    std::puts("  --no-cursor                   Disable separate hardware cursor plane");
+    std::puts("  --install-service             Install & start LocalSystem auto-start service");
+    std::puts("  --uninstall-service           Stop & remove the Windows service");
+    std::puts("  --service-name <name>         Custom Windows service name (default: BMVDisplaySvc)");
+    std::puts("  --help                        Show this help");
 }
 
 bool should_stop(HANDLE stop_evt) noexcept {
@@ -107,10 +110,29 @@ int main(int argc, char **argv) {
                 cfg.format = BMV_FMT_RAW_NV12;
             } else if (std::strcmp(val, "bgra") == 0) {
                 cfg.format = BMV_FMT_RAW_BGRA;
+            } else if (std::strcmp(val, "h264") == 0) {
+                cfg.format = BMV_FMT_H264_ANNEXB;
+            } else if (std::strcmp(val, "hevc") == 0 || std::strcmp(val, "h265") == 0) {
+                cfg.format = BMV_FMT_HEVC_ANNEXB;
             } else {
-                std::fprintf(stderr, "Unknown format: %s\n", val);
+                std::fprintf(stderr, "Unknown format: %s (expected nv12|bgra|h264|hevc)\n", val);
                 return 1;
             }
+        } else if (std::strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--bitrate");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.bitrate_mbps = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (std::strcmp(argv[i], "--gop") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--gop");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.gop_frames = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (std::strcmp(argv[i], "--max-fps") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            forwarded_args.push_back(L"--max-fps");
+            forwarded_args.push_back(utf8_to_wide(val));
+            cfg.max_fps = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
         } else if (std::strcmp(argv[i], "--pages") == 0 && i + 1 < argc) {
             const char *val = argv[++i];
             forwarded_args.push_back(L"--pages");

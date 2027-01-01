@@ -1,6 +1,7 @@
 #include "frame_reader.hpp"
 #include "ram_scanner.hpp"
 #include "renderer.hpp"
+#include "video_decoder.hpp"
 
 #include <pthread.h>
 #include <sched.h>
@@ -28,6 +29,7 @@ void print_usage() {
     std::puts("  --fullscreen         Start in fullscreen (F11 / Alt+Enter toggles)");
     std::puts("  --borderless         Desktop-sized borderless window (Shift+F11; avoids X11 flip queue lag)");
     std::puts("  --vsync              Enable GL swap interval 1 (default: 0)");
+    std::puts("  --sw-decode          Force CPU software decode for H.264/HEVC (default: VA-API/NVDEC)");
     std::puts("  --pin-core <cpu>     Pin host viewer thread to a housekeeping CPU core");
     std::puts("  --help               Show this help");
 }
@@ -53,6 +55,7 @@ int main(int argc, char **argv) {
     std::string file_path;
     pid_t       qemu_pid   = 0;
     int         pin_core   = -1;
+    bool        sw_decode  = false;
     bmv::host::RendererConfig rcfg{};
 
     for (int i = 1; i < argc; ++i) {
@@ -71,6 +74,8 @@ int main(int argc, char **argv) {
             rcfg.borderless = true;
         } else if (std::strcmp(argv[i], "--vsync") == 0) {
             rcfg.vsync = true;
+        } else if (std::strcmp(argv[i], "--sw-decode") == 0) {
+            sw_decode = true;
         } else if (std::strcmp(argv[i], "--pin-core") == 0 && i + 1 < argc) {
             pin_core = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
         } else {
@@ -106,7 +111,9 @@ int main(int argc, char **argv) {
     }
 
     bmv::host::FrameReader  reader;
+    bmv::host::VideoDecoder decoder;
     bmv::host::FrameOutput  frame_out{};
+    bmv::host::FrameOutput  decoded_out{};
     bmv::host::CursorOutput cursor_out{};
 
     bool    waiting_logged = false;
@@ -124,6 +131,7 @@ int main(int argc, char **argv) {
                     waiting_logged = false;
                     pending_cursor = false;
                     reader.reset();
+                    decoder.reset_sync();
                     renderer.set_title("BarelyMetalView — " +
                                        std::to_string(scanner.width()) + "x" +
                                        std::to_string(scanner.height()));
@@ -144,37 +152,73 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        const auto status = reader.poll(scanner, frame_out, cursor_out);
-        if (status == bmv::host::PollStatus::SessionLost) {
-            const uint64_t prev_sid = scanner.session_id();
-            if (scanner.scan_session()) {
-                reader.reset();
-                if (scanner.session_id() != prev_sid) {
-                    renderer.set_title("BarelyMetalView — " +
-                                       std::to_string(scanner.width()) + "x" +
-                                       std::to_string(scanner.height()));
-                }
-            } else {
-                std::puts("[bmv-host] Guest session ended or resized; waiting...");
-                scanner.clear_session();
-                renderer.clear_display();
-                renderer.render();
-                waiting_logged = true;
-            }
-            continue;
-        }
-
         bool present_now = needs_redraw;
-        if (status == bmv::host::PollStatus::Updated) {
-            if (frame_out.updated) {
-                renderer.upload_frame(frame_out);
-                present_now    = true;
-                pending_cursor = false;
+        bool has_decoded_ready = false;
+        bool decoded_limited   = true;
+
+        /*
+         * For encoded streams, drain all currently queued in-order slots (up to 4)
+         * before presenting the freshest decoded frame so P-frames are never skipped!
+         */
+        const int max_drain = bmv_format_is_encoded(static_cast<uint32_t>(scanner.format())) ? 4 : 1;
+        for (int iter = 0; iter < max_drain; ++iter) {
+            const auto status = reader.poll(scanner, frame_out, cursor_out);
+            if (status == bmv::host::PollStatus::SessionLost) {
+                const uint64_t prev_sid = scanner.session_id();
+                if (scanner.scan_session()) {
+                    reader.reset();
+                    decoder.reset_sync();
+                    if (scanner.session_id() != prev_sid) {
+                        renderer.set_title("BarelyMetalView — " +
+                                           std::to_string(scanner.width()) + "x" +
+                                           std::to_string(scanner.height()));
+                    }
+                } else {
+                    std::puts("[bmv-host] Guest session ended or resized; waiting...");
+                    scanner.clear_session();
+                    decoder.reset_sync();
+                    renderer.clear_display();
+                    renderer.render();
+                    waiting_logged = true;
+                }
+                has_decoded_ready = false;
+                present_now       = false;
+                break;
             }
+
+            if (status != bmv::host::PollStatus::Updated) {
+                break;
+            }
+
             if (cursor_out.updated) {
                 renderer.update_cursor(cursor_out);
                 pending_cursor = true;
             }
+
+            if (frame_out.updated) {
+                const auto fmt = static_cast<bmv_format_t>(frame_out.desc.format);
+                if (bmv_format_is_encoded(frame_out.desc.format)) {
+                    if (decoder.active_codec() != fmt) {
+                        decoder.initialize(fmt, sw_decode);
+                    }
+                    if (decoder.decode(frame_out, decoded_out, decoded_limited)) {
+                        has_decoded_ready = true;
+                    }
+                } else {
+                    renderer.upload_frame(frame_out, false);
+                    present_now    = true;
+                    pending_cursor = false;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if (has_decoded_ready) {
+            renderer.upload_frame(decoded_out, decoded_limited);
+            present_now    = true;
+            pending_cursor = false;
         }
 
         /*
@@ -200,8 +244,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    std::printf("[bmv-host] Exiting (frames=%llu, torn_retries=%llu)\n",
+    std::printf("[bmv-host] Exiting (frames=%llu, torn_retries=%llu, keyframe_drops=%llu)\n",
                 static_cast<unsigned long long>(reader.frames_received()),
-                static_cast<unsigned long long>(reader.torn_retries()));
+                static_cast<unsigned long long>(reader.torn_retries()),
+                static_cast<unsigned long long>(decoder.keyframe_drops()));
     return 0;
 }

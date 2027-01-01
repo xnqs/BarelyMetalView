@@ -36,6 +36,7 @@ public:
 
     bool is_initialized() const noexcept { return !chunks_.empty(); }
     bool is_4k() const noexcept { return is_4k_; }
+    bool inline_chunk0() const noexcept { return inline_chunk0_; }
     bool matches(uint32_t width,
                  uint32_t height,
                  bmv_format_t format,
@@ -60,7 +61,7 @@ public:
     static bool enable_large_page_privilege(bool verbose);
 
 private:
-    bool init_2m(uint32_t slot_count, uint32_t slot_bytes);
+    bool init_2m(uint32_t slot_count, uint32_t slot_bytes, bool allow_inline_chunk0);
     bool init_4k(uint32_t slot_count, uint32_t slot_bytes);
     static uint64_t random_u64_nonzero();
 
@@ -69,6 +70,7 @@ private:
     size_t       base_4k_bytes_ = 0;
     bool         locked_4k_     = false;
     bool         is_4k_         = false;
+    bool         inline_chunk0_ = false;
     uint64_t     session_id_    = 0;
     uint32_t     width_         = 0;
     uint32_t     height_        = 0;

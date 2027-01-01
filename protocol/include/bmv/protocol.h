@@ -32,6 +32,7 @@ extern "C" {
 #define BMV_CURSOR_BUF1_OFFSET   (BMV_CURSOR_BUF0_OFFSET + BMV_CURSOR_BUF_SIZE)
 #define BMV_INLINE_RING_OFFSET   (BMV_CURSOR_BUF1_OFFSET + BMV_CURSOR_BUF_SIZE)
 #define BMV_INLINE_RING_SIZE     (BMV_CHUNK_SIZE - BMV_INLINE_RING_OFFSET)
+#define BMV_ENCODED_SLOT_BYTES   384000u              /* 4 * 384,000 = 1,536,000 <= BMV_INLINE_RING_SIZE */
 
 /* 4 KiB mode cursor chunk allocation: 66 * 4032 = 266,112 >= 262,144 bytes per cursor slot */
 #define BMV_4K_CURSOR_CHUNKS_PER_SLOT 66u
@@ -194,6 +195,10 @@ static inline uint64_t bmv_mix64(uint64_t x) {
 
 static inline int bmv_role_is_4k(uint32_t role) {
     return role == (uint32_t)BMV_ROLE_CONTROL_4K || role == (uint32_t)BMV_ROLE_DATA_4K;
+}
+
+static inline int bmv_format_is_encoded(uint32_t fmt) {
+    return fmt == (uint32_t)BMV_FMT_H264_ANNEXB || fmt == (uint32_t)BMV_FMT_HEVC_ANNEXB;
 }
 
 static inline uint64_t bmv_compute_header_crc(const bmv_chunk_header_t *hdr) {
